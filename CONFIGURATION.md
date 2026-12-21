@@ -144,6 +144,9 @@ cp -p ~/.ssh/authorized_keys.bak-<date> ~/.ssh/authorized_keys.orig-ssh-hardenin
 - `firewalla-ssh-hardening.path` fires when `sshd_config`, `sshd_config.d/` or either `authorized_keys` file changes.
 - `firewalla-ssh-hardening.timer` fires 5 minutes after boot, then hourly.
 - Both run `enforce`. It is idempotent: sshd is reloaded only when something actually changed.
+- **Survives Firewalla updates:** the units live in `/run` and the watchdog's copy in `/usr/local/sbin`, and both are recreated by `post_main.d` → `apply` on **every boot**.
+- **Self-heal:** if the `/usr/local/sbin` copy disappears while the units are still running (e.g. the overlay is reset without a reboot), the service runs the persistent `post_main.d` copy's `apply` instead, which reinstalls the copy and the units. A warning is logged.
+- **Health check:** `check` reports whether `.path` and `.timer` are active and whether the watchdog's copy matches the `post_main.d` copy. If not, it prints the fix and exits **6**.
 - Changes to `ssh-hardening.conf` are **not** watched. Run `enforce` after editing it, or wait for the next timer run.
 
 ## Modes and exit codes
@@ -155,7 +158,7 @@ ssh-hardening.sh [apply|enforce|check|preflight|fix-crlf|restore-keys [--yes]|re
 |---|---|
 | `apply` (default) | `enforce` + install watchdog. Used by `post_main.d` |
 | `enforce` | Fix drift → `sshd -t` → reload → verify. Used by the watchdog and after config changes |
-| `check` | Read-only. Compares every policy line with `sshd -T` and reports how many config overrides are loaded |
+| `check` | Read-only. Compares every policy line with `sshd -T`, reports how many config overrides are loaded, and reports watchdog health |
 | `preflight` | Read-only. Lists key verdicts, duplicates and CRLF |
 | `fix-crlf` | Strips Windows `\r` line endings from `authorized_keys` after making a rotated backup |
 | `restore-keys [--yes]` | Puts back `authorized_keys.orig-ssh-hardening`. Shows lines added and removed, asks first, and saves the current file as a rotated backup |
@@ -170,6 +173,7 @@ ssh-hardening.sh [apply|enforce|check|preflight|fix-crlf|restore-keys [--yes]|re
 | 3 | Usage, environment or invalid `ssh-hardening.conf` value |
 | 4 | Key gate: no policy-compatible key for `pi` (nothing applied) |
 | 5 | Aborted: `passwords off` or `restore-keys` not confirmed, or no terminal without `--yes` |
+| 6 | `check`: policy is in effect, but the watchdog isn't running or its copy is outdated. Fix: `ssh-hardening.sh apply` |
 
 The script re-runs itself with `sudo -n` when started as `pi`.
 
@@ -189,4 +193,5 @@ Expect `kex: algorithm: sntrup761x25519-sha512…` on today's Firewalla, or `mlk
 - `pubkeyacceptedalgorithms` missing entirely → a non-policy key type (e.g. ECDSA) is present (`preflight` shows `BLOCK`).
 - `PerSource*` missing → this OpenSSH doesn't support it (upstream 9.8+, or a distro backport).
 - `check` exits 3 right after you edit `ssh-hardening.conf` → a value is invalid. The error names the key.
+- `check` exits 6 / prints `WATCHDOG:` lines → run `~/.firewalla/config/post_main.d/ssh-hardening.sh apply`. This is normal right after a manual `./ssh-hardening.sh apply` from the repo clone (the copies differ): use `./install.sh` instead.
 - Watchdog state: `systemctl status firewalla-ssh-hardening.path firewalla-ssh-hardening.timer`
