@@ -36,7 +36,7 @@ This saves a pristine copy of `authorized_keys`, copies the script to `~/.firewa
 
 ```bash
 S=~/.firewalla/config/post_main.d/ssh-hardening.sh
-$S check              # is the policy in effect?
+$S check              # policy in effect + watchdog running? (exit 0 ok, 2 policy, 6 watchdog)
 $S preflight          # your keys: OK / WEAK / BLOCK, duplicates, Windows line endings
 $S fix-crlf           # strip Windows line endings from authorized_keys (keeps 7 backups)
 $S passwords status   # password login is left ON by default; `passwords off|on` toggles it

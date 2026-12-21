@@ -24,6 +24,7 @@
 #
 # Exit: 0 ok | 1 sshd -t failed (rolled back) | 2 effective config != policy
 #       3 usage/env | 4 key gate: no policy-compatible key for pi | 5 aborted by user
+#       6 check: policy OK but watchdog not running / outdated (fix: apply)
 
 set -Eeuo pipefail
 umask 022
@@ -35,6 +36,7 @@ readonly DROPIN_DIR=/etc/ssh/sshd_config.d
 readonly DROPIN=$DROPIN_DIR/00-$NAME.conf       # 00- so no other drop-in sorts ahead (first match wins)
 readonly INCLUDE_LINE='Include /etc/ssh/sshd_config.d/*.conf'
 readonly BIN=/usr/local/sbin/$NAME              # root-owned copy executed by the units
+readonly PMD=/home/pi/.firewalla/config/post_main.d/ssh-hardening.sh   # persistent copy run at boot
 readonly UNIT_DIR=/run/systemd/system
 readonly LOCK=/run/lock/$NAME.lock
 readonly INCLUDE_MARKER=/run/$NAME.include-added   # set only if the Include line was absent
@@ -317,7 +319,9 @@ StartLimitBurst=10
 
 [Service]
 Type=oneshot
-ExecStart=$BIN enforce
+# Self-heal: if the /usr/local/sbin copy is gone (overlay reset without reboot),
+# run the persistent post_main.d copy's apply, which reinstalls copy + units.
+ExecStart=/bin/bash -c 'if [ -x $BIN ]; then exec $BIN enforce; else logger -t $NAME -p auth.warning "watchdog copy missing; self-healing via $PMD apply"; exec $PMD apply; fi'
 PrivateTmp=yes
 ProtectHome=read-only
 NoNewPrivileges=yes
@@ -366,12 +370,29 @@ remove() {
     log notice "removed for this boot; delete post_main.d/ssh-hardening.sh to make it permanent"
 }
 
+# watchdog_health — print watchdog status lines; return 1 if anything is missing or stale.
+watchdog_health() {
+    local u bad=0
+    for u in "$NAME.path" "$NAME.timer"; do
+        if systemctl is-active --quiet "$u" 2>/dev/null; then echo "watchdog: $u active"
+        else echo "WATCHDOG: $u NOT active"; bad=1; fi
+    done
+    if [[ ! -x $BIN ]]; then
+        echo "WATCHDOG: $BIN missing"; bad=1
+    elif [[ -f $PMD ]] && ! cmp -s "$BIN" "$PMD"; then
+        echo "WATCHDOG: $BIN differs from $PMD (outdated copy)"; bad=1
+    fi
+    (( bad )) && echo "WATCHDOG: fix with: $PMD apply"
+    return "$bad"
+}
+
 check() {
     if verify; then
         if (( CONF_LOADED )); then echo "config: $CONF_LOADED override(s) from $CONF_FILE"; fi
         echo "PASS"; sshd -T | grep -iE '^(kexalgorithms|ciphers|macs|hostkeyalgorithms|pubkeyacceptedalgorithms|requiredrsasize|maxstartups|persource|passwordauthentication)'
+        watchdog_health || { log warning "policy OK but watchdog not healthy"; exit 6; }
     else
-        echo "FAIL (journalctl -t $NAME)"; exit 2
+        echo "FAIL (journalctl -t $NAME)"; watchdog_health || true; exit 2
     fi
 }
 
@@ -510,8 +531,11 @@ snapshot_originals() {
     local f
     for f in "${AUTH_KEY_FILES[@]}"; do
         [[ -f $f && ! -e $f$ORIG_SUFFIX ]] || continue
-        cp -p -- "$f" "$f$ORIG_SUFFIX"
-        log info "saved pristine copy $f$ORIG_SUFFIX"
+        if cp -p -- "$f" "$f$ORIG_SUFFIX" 2>/dev/null; then
+            log info "saved pristine copy $f$ORIG_SUFFIX"
+        else
+            log warning "could not save pristine copy $f$ORIG_SUFFIX (read-only?); will retry next run"
+        fi
     done
 }
 
