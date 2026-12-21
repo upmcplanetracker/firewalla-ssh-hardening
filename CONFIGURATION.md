@@ -1,49 +1,87 @@
 # Configuration
 
+- [Files](#files)
+- [Policy](#policy)
+- [Changing settings](#changing-settings)
+- [Lockout guards](#lockout-guards)
+- [Password login](#password-login)
+- [CRLF line endings and backups](#crlf-line-endings-and-backups)
+- [Uninstall and restoring originals](#uninstall-and-restoring-originals)
+- [Watchdog](#watchdog)
+- [Modes and exit codes](#modes-and-exit-codes)
+- [Verify from a client](#verify-from-a-client)
+- [Troubleshooting](#troubleshooting)
+
 ## Files
 
 | Path | Lifetime | Purpose |
 |---|---|---|
-| `~/.firewalla/config/post_main.d/ssh-hardening.sh` | persistent | Run by Firewalla on every boot |
-| `/etc/ssh/sshd_config.d/00-firewalla-ssh-hardening.conf` | until reboot (overlay) | Generated policy |
+| `~/.firewalla/config/post_main.d/ssh-hardening.sh` | persistent | Run by Firewalla on every boot. `install.sh` copies it here, overwriting any earlier copy |
+| `~/.firewalla/config/ssh-hardening.conf` | persistent | **Your overrides** (optional). See [Changing settings](#changing-settings) |
+| `~/.firewalla/config/ssh-hardening.passwords` | persistent | Saved `passwords off` setting |
+| `~/.ssh/authorized_keys.orig-ssh-hardening` | persistent | **Pristine copy**, taken the first time the script runs (`apply` or `fix-crlf`). Never overwritten or rotated. `uninstall.sh` restores it |
+| `~/.ssh/authorized_keys.bak-*` | persistent | Rotated backups (newest `BACKUP_KEEP` kept) |
+| `/etc/ssh/sshd_config.d/00-firewalla-ssh-hardening.conf` | until reboot (overlay) | Generated policy. **Don't edit it**: it's regenerated on every boot and whenever it drifts |
 | `Include /etc/ssh/sshd_config.d/*.conf` on line 1 of `/etc/ssh/sshd_config` | until reboot | Firewalla's config lacks it. sshd uses the first value it reads, so the Include must come first |
 | `/usr/local/sbin/firewalla-ssh-hardening` | until reboot | Root-owned copy that the watchdog runs |
 | `/run/systemd/system/firewalla-ssh-hardening.{service,path,timer}` | until reboot | Watchdog |
 | `/run/firewalla-ssh-hardening.include-added` | until reboot | Marker. It exists only if the script **added** the Include line, so `remove` takes out only what it added |
-| `~/.ssh/authorized_keys.orig-ssh-hardening` | persistent | **Pristine copy**, taken the first time the script runs (`apply` or `fix-crlf`). Never overwritten or rotated. `uninstall.sh` restores it |
-| `~/.ssh/authorized_keys.bak-*` | persistent | Rotated backups (newest `BACKUP_KEEP` kept) |
-| `~/.firewalla/config/ssh-hardening.passwords` | persistent | Saved `passwords off` setting |
 
-Firewalla's root filesystem is an overlay that resets on reboot and firmware update. Everything except the `post_main.d` copy is recreated on each boot.
+Firewalla's root filesystem is an overlay that resets on reboot and firmware update. Everything in `/etc`, `/usr/local` and `/run` is recreated on each boot by the `post_main.d` copy.
 
 ## Policy
 
-Each list is in preference order and filtered by `ssh -Q` to what the local OpenSSH supports. Newer algorithms switch on automatically when Firewalla's firmware ships a newer OpenSSH.
+Each list is in preference order and filtered by `ssh -Q` to what the local OpenSSH supports. Newer algorithms switch on automatically when Firewalla's firmware ships a newer OpenSSH. At the time of writing, the Firewalla Gold Plus ships **OpenSSH 8.9p1** (Ubuntu 22.04 base).
 
-| Directive | Value | Notes |
+| Directive | Value | On OpenSSH 8.9 (Firewalla today) |
 |---|---|---|
-| `KexAlgorithms` | `mlkem768x25519-sha256`, `sntrup761x25519-sha512(@openssh.com)`, `curve25519-sha256(@libssh.org)`, `diffie-hellman-group16/18-sha512` | PQ hybrids first. ML-KEM needs OpenSSH 9.9+. The classical algorithms are kept only as a fallback for older clients |
-| `Ciphers` | `chacha20-poly1305`, `aes256/128-gcm`, `aes256/192/128-ctr` | No CBC, no 3DES |
-| `MACs` | `hmac-sha2-256/512-etm`, `umac-128-etm` | Encrypt-then-MAC only, no SHA-1 |
-| `HostKeyAlgorithms` | `ssh-ed25519`, `rsa-sha2-512/256` | No NIST ECDSA, no `ssh-rsa` (SHA-1) |
-| `PubkeyAcceptedAlgorithms` | `ssh-ed25519`, `sk-ssh-ed25519`, `rsa-sha2-512/256` | **Guarded** (see below) |
-| `RequiredRSASize` | `3072` | **Guarded**. Needs OpenSSH 9.1+ |
-| `MaxStartups` | `10:30:60` | DHEat mitigation |
-| `PerSourceMaxStartups` / `PerSourceNetBlockSize` | `3` / `32:128` | DHEat mitigation, per source. Needs OpenSSH 9.8+ |
+| `KexAlgorithms` | `mlkem768x25519-sha256`, `sntrup761x25519-sha512(@openssh.com)`, `curve25519-sha256(@libssh.org)`, `diffie-hellman-group16/18-sha512` | `sntrup761x25519` (PQ hybrid) is first. ML-KEM needs 9.9+ and is added automatically when available. Classical algorithms are kept only as a fallback for older clients |
+| `Ciphers` | `chacha20-poly1305`, `aes256/128-gcm`, `aes256/192/128-ctr` | All active. No CBC, no 3DES |
+| `MACs` | `hmac-sha2-256/512-etm`, `umac-128-etm` | All active. Encrypt-then-MAC only, no SHA-1 |
+| `HostKeyAlgorithms` | `ssh-ed25519`, `rsa-sha2-512/256` | Active. The ECDSA host key stays on disk but is never offered. No `ssh-rsa` (SHA-1) |
+| `PubkeyAcceptedAlgorithms` | `ssh-ed25519`, `sk-ssh-ed25519`, `rsa-sha2-512/256` | **RSA is included only if needed** (`ALLOW_RSA_PUBKEYS=auto`): ED25519-only when no RSA user keys are present. **Guarded** (see below) |
+| `RequiredRSASize` | `MIN_RSA_BITS` (3072) | Not available (needs 9.1+). Skipped and logged |
+| `MaxStartups` | `10:30:60` | Active. DHEat mitigation |
+| `PerSourceMaxStartups` / `PerSourceNetBlockSize` | `3` / `32:128` | Active. Upstream added these in 9.8 and Ubuntu backported them. Each optional directive is probed, so it's used wherever it exists |
 
-To change the policy, edit the `PREF_*` arrays and `MIN_RSA_BITS` at the top of the script, then re-run `apply`.
+**Why RSA is dropped automatically:** sshd 8.9 can't enforce a minimum RSA key size. With `ALLOW_RSA_PUBKEYS=auto`, RSA user keys are accepted only when sshd can enforce `RequiredRSASize`, or when an RSA key is actually in `authorized_keys` (so nobody is locked out). If someone later adds an RSA key, the watchdog sees the change and turns RSA back on.
+
+## Changing settings
+
+The adjustable settings are listed in the `USER SETTINGS` block at the top of `ssh-hardening.sh`:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `ALLOW_RSA_PUBKEYS` | `auto` | `auto` as described above. `yes` always allows RSA (any size on OpenSSH < 9.1). `no` is ED25519-only, but is ignored unless `pi` has an ED25519 key |
+| `MIN_RSA_BITS` | `3072` | `RequiredRSASize` (9.1+) and preflight's `WEAK` threshold. Must be ≥ 2048 |
+| `BACKUP_KEEP` | `7` | Number of `authorized_keys.bak-*` backups kept. Must be ≥ 1 |
+| `PREF_KEX`, `PREF_CIPHERS`, `PREF_MACS`, `PREF_HOSTKEY`, `PREF_PUBKEY` | see Policy | Algorithm lists in preference order. Unsupported entries are dropped automatically |
+
+**Option 1 (recommended): an override file.** It survives `git pull`, `./install.sh`, reboots and firmware updates.
+```bash
+cp ssh-hardening.conf.example ~/.firewalla/config/ssh-hardening.conf
+nano ~/.firewalla/config/ssh-hardening.conf          # uncomment / edit lines
+~/.firewalla/config/post_main.d/ssh-hardening.sh enforce
+~/.firewalla/config/post_main.d/ssh-hardening.sh check   # first line: "config: N override(s) from …"
+```
+- The format is `KEY=value`, with lists space- or comma-separated and `#` starting a comment. Windows line endings are fine.
+- The file is **parsed, never executed**. Only the keys above are accepted.
+- Unknown keys are ignored with a warning. Invalid values stop the script (exit 3) without changing anything.
+
+**Option 2: edit the script defaults.** Edit the `USER SETTINGS` block in your clone's `ssh-hardening.sh`, then re-run `./install.sh`, which copies it into `post_main.d`. Local edits block `git pull`, so run `git stash` → `git pull` → `git stash pop` first. Don't edit the `post_main.d` copy directly: the next `./install.sh` overwrites it.
+
+**Your own sshd settings** (e.g. `AllowUsers`) can go in a separate `post_main.d` script that writes another file into `/etc/ssh/sshd_config.d/`. sshd uses the **first** value it reads, and `00-firewalla-ssh-hardening.conf` sorts first, so your file can only add directives this script doesn't set. The only exception is password login: use `passwords off|on`.
 
 ## Lockout guards
 
-- **Key gate:** `apply` and `enforce` (and `install.sh`) **stop without changing anything** unless `pi` has at least one ED25519, ED25519-SK or RSA ≥ 3072 key in `/home/pi/.ssh/authorized_keys`. They log the reason and print the steps for creating a key. This only checks that a key is present, not that you hold the matching private key, so always test a new login.
-- **Key types:** If any key in `/home/pi/.ssh/authorized_keys` or `/root/.ssh/authorized_keys` is ECDSA, DSA or another non-policy type, `PubkeyAcceptedAlgorithms` is left out.
-- **RSA size:** If any authorized RSA key, or the RSA host key, is under 3072 bits, `RequiredRSASize` is left out.
-- **Live re-check:** The watchdog watches `authorized_keys`. Adding a non-policy key relaxes the matching directive automatically.
+- **Key gate:** `apply` and `enforce` (and `install.sh`) **stop without changing anything** unless `pi` has at least one ED25519, ED25519-SK or RSA ≥ `MIN_RSA_BITS` key in `/home/pi/.ssh/authorized_keys`. They log the reason and print the steps for creating a key. This only checks that a key is present, not that you hold the matching private key, so always test a new login.
+- **Key types:** If any key in `/home/pi/.ssh/authorized_keys` or `/root/.ssh/authorized_keys` is ECDSA, DSA or another non-policy type, `PubkeyAcceptedAlgorithms` is left out entirely.
+- **RSA:** In `auto` mode, any RSA user key keeps RSA accepted. `no` is ignored unless `pi` has an ED25519 key. `RequiredRSASize` is left out if any authorized RSA key, or the RSA host key, is under `MIN_RSA_BITS`.
+- **Live re-check:** The watchdog watches `authorized_keys`. Adding a key relaxes the matching directive automatically.
 - **Unsupported directives:** Each optional directive is tested with `sshd -t -o …` first and dropped if this sshd doesn't accept it.
 - **Validation:** If `sshd -t` rejects the new config, both files are restored from backup and sshd is not reloaded.
-- **Passwords:** Password login is **not** changed. Firewalla's app-managed SSH password still works.
 
-Run `ssh-hardening.sh preflight` to see each key's verdict (`OK` / `WEAK` / `BLOCK`), fingerprint and comment, with duplicates flagged. Use the fingerprint to find a weak key on your client (`ssh-keygen -lf ~/.ssh/id_rsa.pub`) before you remove its line.
+Run `ssh-hardening.sh preflight` to see each key's verdict (`OK` / `WEAK` / `BLOCK`), fingerprint and comment, with duplicates and CRLF line endings flagged. Use the fingerprint to find a key on your client (`ssh-keygen -lf ~/.ssh/id_ed25519.pub`) before you remove its line.
 
 ## Password login
 
@@ -73,11 +111,11 @@ ssh-hardening.sh passwords on            # restore Firewalla's default
 Keys pasted from Windows can leave `\r` at the end of `authorized_keys` lines. sshd still accepts them, but edits like `sed '/comment$/d'` silently miss those lines. `preflight` reports any file that contains them.
 
 `fix-crlf` handles each `authorized_keys` file that has CRs:
-1. It copies the file to `authorized_keys.bak-YYYYMMDD-HHMMSS`, keeping owner and mode.
+1. It copies the file to `authorized_keys.bak-YYYYMMDD-HHMMSS-<ns>`, keeping owner and mode.
 2. It strips the `\r` characters in place with an atomic rewrite.
 3. It keeps only the newest **`BACKUP_KEEP`** (default **7**) `authorized_keys.bak-*` files, sorted by modification time. That includes backups you made by hand with the same prefix.
 
-To change the limit, edit `readonly BACKUP_KEEP=${BACKUP_KEEP:-7}` near the top of the script. `sudo` strips environment variables, so `BACKUP_KEEP=N ./ssh-hardening.sh …` only takes effect when run as root. Values below 1 are rejected.
+To keep a different number of backups, set `BACKUP_KEEP=N` in `~/.firewalla/config/ssh-hardening.conf` (see [Changing settings](#changing-settings)).
 
 The script makes no other persistent backups. The rollback copies of `sshd_config` are temporary and deleted on exit.
 
@@ -94,7 +132,7 @@ The script makes no other persistent backups. The rollback copies of `sshd_confi
    - It first prints how many lines were added since install (these will be dropped) and how many were removed (these will come back).
    - The current file is saved as a rotated `.bak-*` first, so keys added since install can be recovered.
    - Once restored, the `.orig` copy is deleted.
-3. **Persistent state:** deletes the `passwords` setting and the `post_main.d` script, so nothing re-applies at boot.
+3. **Persistent state:** deletes the `passwords` setting and the `post_main.d` script, so nothing re-applies at boot. Your `ssh-hardening.conf` and the `.bak-*` backups are left in place. Delete them yourself if you don't need them.
 
 **Installed before pristine copies existed?** The first run of the new version snapshots `authorized_keys` **as it is at that moment**. If you already have an earlier hand-made backup that is the real original, seed the snapshot with it **before** updating:
 ```bash
@@ -106,6 +144,7 @@ cp -p ~/.ssh/authorized_keys.bak-<date> ~/.ssh/authorized_keys.orig-ssh-hardenin
 - `firewalla-ssh-hardening.path` fires when `sshd_config`, `sshd_config.d/` or either `authorized_keys` file changes.
 - `firewalla-ssh-hardening.timer` fires 5 minutes after boot, then hourly.
 - Both run `enforce`. It is idempotent: sshd is reloaded only when something actually changed.
+- Changes to `ssh-hardening.conf` are **not** watched. Run `enforce` after editing it, or wait for the next timer run.
 
 ## Modes and exit codes
 
@@ -115,12 +154,12 @@ ssh-hardening.sh [apply|enforce|check|preflight|fix-crlf|restore-keys [--yes]|re
 | Mode | Effect |
 |---|---|
 | `apply` (default) | `enforce` + install watchdog. Used by `post_main.d` |
-| `enforce` | Fix drift → `sshd -t` → reload → verify. Used by the watchdog |
-| `check` | Read-only. Compares every policy line with `sshd -T` |
-| `preflight` | Read-only. Lists key verdicts |
-| `fix-crlf` | Strips Windows `\r` line endings from `authorized_keys` after making a rotated backup (see below) |
+| `enforce` | Fix drift → `sshd -t` → reload → verify. Used by the watchdog and after config changes |
+| `check` | Read-only. Compares every policy line with `sshd -T` and reports how many config overrides are loaded |
+| `preflight` | Read-only. Lists key verdicts, duplicates and CRLF |
+| `fix-crlf` | Strips Windows `\r` line endings from `authorized_keys` after making a rotated backup |
 | `restore-keys [--yes]` | Puts back `authorized_keys.orig-ssh-hardening`. Shows lines added and removed, asks first, and saves the current file as a rotated backup |
-| `passwords on\|off\|status [--yes]` | Toggle password login (see above) |
+| `passwords on\|off\|status [--yes]` | Toggle password login (see [Password login](#password-login)) |
 | `remove` | Removes the drop-in, the watchdog and (if the script added it) the Include line, then reloads sshd, for this boot only. `uninstall.sh` makes it permanent |
 
 | Exit | Meaning |
@@ -128,9 +167,9 @@ ssh-hardening.sh [apply|enforce|check|preflight|fix-crlf|restore-keys [--yes]|re
 | 0 | OK |
 | 1 | `sshd -t` failed, rolled back |
 | 2 | Effective config ≠ policy (something earlier in the config overrides it) |
-| 3 | Usage or environment error |
+| 3 | Usage, environment or invalid `ssh-hardening.conf` value |
 | 4 | Key gate: no policy-compatible key for `pi` (nothing applied) |
-| 5 | `passwords off` aborted (not confirmed, or no terminal without `--yes`) |
+| 5 | Aborted: `passwords off` or `restore-keys` not confirmed, or no terminal without `--yes` |
 
 The script re-runs itself with `sudo -n` when started as `pi`.
 
@@ -140,11 +179,14 @@ The script re-runs itself with `sudo -n` when started as `pi`.
 ssh -vv pi@<firewalla-ip> exit 2>&1 | grep -E 'kex: algorithm|host key algorithm|cipher:'
 nmap --script ssh2-enum-algos -p22 <firewalla-ip>      # or: ssh-audit <firewalla-ip>
 ```
-Expect `kex: algorithm: mlkem768x25519-sha256` or `sntrup761x25519-sha512…`.
+Expect `kex: algorithm: sntrup761x25519-sha512…` on today's Firewalla, or `mlkem768x25519-sha256` once it ships OpenSSH 9.9+.
 
 ## Troubleshooting
 
 - Logs: `journalctl -t firewalla-ssh-hardening`
-- `RequiredRSASize` missing from `check` output → a sub-3072 RSA key is present (run `preflight`), or OpenSSH is older than 9.1.
-- `PerSource*` missing → OpenSSH is older than 9.8.
+- `requiredrsasize` missing from `check` → OpenSSH is older than 9.1 (Firewalla 8.9: expected), or a sub-`MIN_RSA_BITS` RSA key is present (run `preflight`).
+- `pubkeyacceptedalgorithms` shows no `rsa-sha2-*` → this is expected in `auto` mode with no RSA user keys. Add an RSA key, or set `ALLOW_RSA_PUBKEYS=yes`.
+- `pubkeyacceptedalgorithms` missing entirely → a non-policy key type (e.g. ECDSA) is present (`preflight` shows `BLOCK`).
+- `PerSource*` missing → this OpenSSH doesn't support it (upstream 9.8+, or a distro backport).
+- `check` exits 3 right after you edit `ssh-hardening.conf` → a value is invalid. The error names the key.
 - Watchdog state: `systemctl status firewalla-ssh-hardening.path firewalla-ssh-hardening.timer`

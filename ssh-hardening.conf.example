@@ -1,0 +1,36 @@
+# ssh-hardening.conf — optional overrides for firewalla-ssh-hardening.
+#
+# Copy to:  /home/pi/.firewalla/config/ssh-hardening.conf
+# Apply:    ~/.firewalla/config/post_main.d/ssh-hardening.sh enforce
+# Verify:   ~/.firewalla/config/post_main.d/ssh-hardening.sh check
+#           (first line shows "config: N override(s) from ...")
+#
+# Survives git pull, ./install.sh, reboots and firmware updates.
+# Format: KEY=value, one per line; '#' starts a comment. The file is PARSED,
+# never executed. Unknown keys are ignored with a warning; invalid values stop
+# the script (exit 3) without changing anything. Delete a line to get the default.
+
+# RSA user keys in PubkeyAcceptedAlgorithms: auto | yes | no   (default: auto)
+#   auto  RSA allowed only if sshd supports RequiredRSASize (OpenSSH 9.1+) or an
+#         RSA key is in authorized_keys; otherwise ED25519-only. Re-checked
+#         whenever authorized_keys changes.
+#   yes   always allow RSA (any key size if OpenSSH < 9.1).
+#   no    ED25519-only. Ignored unless pi has an ED25519 key (lockout guard).
+#ALLOW_RSA_PUBKEYS=auto
+
+# Minimum RSA key size: RequiredRSASize (OpenSSH 9.1+) and preflight's WEAK flag. >= 2048.
+#MIN_RSA_BITS=3072
+
+# authorized_keys.bak-* backups kept by fix-crlf / restore-keys. >= 1.
+#BACKUP_KEEP=7
+
+# Algorithm lists, space- or comma-separated, in preference order. Entries the
+# local OpenSSH doesn't support are dropped automatically. Defaults shown.
+#PREF_KEX="mlkem768x25519-sha256 sntrup761x25519-sha512 sntrup761x25519-sha512@openssh.com curve25519-sha256 curve25519-sha256@libssh.org diffie-hellman-group16-sha512 diffie-hellman-group18-sha512"
+#PREF_CIPHERS="chacha20-poly1305@openssh.com aes256-gcm@openssh.com aes128-gcm@openssh.com aes256-ctr aes192-ctr aes128-ctr"
+#PREF_MACS="hmac-sha2-256-etm@openssh.com hmac-sha2-512-etm@openssh.com umac-128-etm@openssh.com"
+#PREF_HOSTKEY="ssh-ed25519 rsa-sha2-512 rsa-sha2-256"
+#PREF_PUBKEY="ssh-ed25519 sk-ssh-ed25519@openssh.com rsa-sha2-512 rsa-sha2-256"
+
+# Example: PQ-only key exchange (clients older than OpenSSH 8.5 can no longer connect):
+#PREF_KEX="mlkem768x25519-sha256 sntrup761x25519-sha512 sntrup761x25519-sha512@openssh.com"

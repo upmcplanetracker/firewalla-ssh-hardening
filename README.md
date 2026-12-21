@@ -1,18 +1,18 @@
 # firewalla-ssh-hardening
 
-Locks the Firewalla's SSH server to post-quantum hybrid key exchange and modern-only crypto. The settings are re-applied on every boot, after firmware updates and whenever `sshd_config` changes.
+Locks the Firewalla's SSH server to post-quantum hybrid key exchange and modern-only crypto. The settings are re-applied on every boot, after firmware updates and whenever `sshd_config` or `authorized_keys` changes. Your original `authorized_keys` is kept so uninstalling can put it back.
 
 > ⚠️ **AI notice:** This project was written by [Claude](https://claude.ai) (Anthropic) with human review and on-device testing. Read the script before you run it as root on your network's gateway.
 
 ## Why
 
-- **Harvest now, decrypt later.** Captured SSH traffic can be decrypted later if a quantum computer ever breaks classical key exchange. Hybrid PQ key exchange (`mlkem768x25519`, `sntrup761x25519`) closes that gap today. OpenSSH 10.1+ clients now warn when a server doesn't offer PQ.
+- **Harvest now, decrypt later.** Captured SSH traffic can be decrypted later if a quantum computer ever breaks classical key exchange. Hybrid PQ key exchange (`sntrup761x25519` today, `mlkem768x25519` once Firewalla ships OpenSSH 9.9+) closes that gap. OpenSSH 10.1+ clients now warn when a server doesn't offer PQ.
 - **NIST's timeline.** NIST IR 8547 deprecates quantum-vulnerable public-key algorithms and sets 2035 as the target for completing the federal migration.
 - **Firewalla resets `/etc` on reboot and updates**, so a hand edit to `sshd_config` doesn't last. This script runs from `post_main.d` and also installs a watchdog that re-applies the settings whenever they drift.
 
 ## Requirements
 
-- **Key-based SSH login for `pi` must already work.** `install.sh`, `apply` and `enforce` all stop, change nothing and print setup steps if there is no ED25519 or RSA ≥ 3072 key in `~/.ssh/authorized_keys`:
+- **Key-based SSH login for `pi` must already work.** The installer and the script stop, change nothing and print these steps if `~/.ssh/authorized_keys` has no ED25519 (or RSA ≥ 3072) key:
   ```bash
   # on your computer
   ssh-keygen -t ed25519
@@ -20,7 +20,6 @@ Locks the Firewalla's SSH server to post-quantum hybrid key exchange and modern-
   ssh pi@<firewalla-ip>   # must log in without the password
   ```
 - Your SSH client should be OpenSSH 9.0+ so it negotiates the PQ key exchange.
-- Password login stays **on** by default. `ssh-hardening.sh passwords off|on` toggles it, with a lockout warning and an automatic revert if your key disappears. Turning it off likely breaks Firewalla Remote Support. See [CONFIGURATION.md](CONFIGURATION.md#password-login).
 
 ## Install
 
@@ -29,12 +28,39 @@ On the Firewalla, as `pi`:
 git clone https://github.com/upmcplanetracker/firewalla-ssh-hardening.git
 cd firewalla-ssh-hardening && ./install.sh
 ```
-This copies the script to `~/.firewalla/config/post_main.d/ssh-hardening.sh`, applies it and verifies it. **Keep your current session open** and test a new login before you close it.
+This saves a pristine copy of `authorized_keys`, copies the script to `~/.firewalla/config/post_main.d/`, applies it and verifies it. **Keep your current session open** and test a new login before you close it.
 
-Check status anytime: `~/.firewalla/config/post_main.d/ssh-hardening.sh check`
-Uninstall: `./uninstall.sh` removes the hardening and offers to restore your original `authorized_keys` (a copy saved on first install). See [CONFIGURATION.md](CONFIGURATION.md#uninstall-and-restoring-originals).
+**Update:** `git pull && ./install.sh`
 
-Policy, safety guards, modes, exit codes and troubleshooting: **[CONFIGURATION.md](CONFIGURATION.md)**.
+## Everyday commands
+
+```bash
+S=~/.firewalla/config/post_main.d/ssh-hardening.sh
+$S check              # is the policy in effect?
+$S preflight          # your keys: OK / WEAK / BLOCK, duplicates, Windows line endings
+$S fix-crlf           # strip Windows line endings from authorized_keys (keeps 7 backups)
+$S passwords status   # password login is left ON by default; `passwords off|on` toggles it
+```
+Turning passwords off can lock you out and will likely break Firewalla Remote Support. Read [Password login](CONFIGURATION.md#password-login) first.
+
+## Notes for today's Firewalla (OpenSSH 8.9)
+
+- PQ key exchange is `sntrup761x25519`. ML-KEM switches on by itself after a firmware update to OpenSSH 9.9+.
+- sshd 8.9 can't enforce a minimum RSA key size, so the script **accepts only ED25519 user keys unless an RSA key is in `authorized_keys`**. Adding one turns RSA back on automatically.
+
+## Changing settings
+
+Copy `ssh-hardening.conf.example` to `~/.firewalla/config/ssh-hardening.conf`, edit it, then run `$S enforce`. This file survives updates and reboots. You can also edit the `USER SETTINGS` block at the top of `ssh-hardening.sh` and re-run `./install.sh`. Details: [Changing settings](CONFIGURATION.md#changing-settings).
+
+## Uninstall
+
+```bash
+./uninstall.sh              # removes the hardening, offers to restore your original authorized_keys
+./uninstall.sh --keep-keys  # removes the hardening, leaves authorized_keys alone
+```
+Details: [Uninstall and restoring originals](CONFIGURATION.md#uninstall-and-restoring-originals).
+
+Full policy, safety guards, modes, exit codes and troubleshooting: **[CONFIGURATION.md](CONFIGURATION.md)**.
 
 ## References
 
