@@ -8,15 +8,18 @@
 # units (/run, no persistent footprint) that re-enforce whenever sshd_config,
 # the drop-in dir, or authorized_keys change, plus hourly.
 #
-# Usage: ssh-hardening.sh [apply|enforce|check|preflight|remove|-h]
+# Usage: ssh-hardening.sh [apply|enforce|check|preflight|remove|passwords on|off|status [--yes]|-h]
 #   apply      (default) enforce + install watchdog units     <- post_main.d
 #   enforce    fix drift, validate, reload, verify            <- watchdog
 #   check      read-only; exit 0 iff effective config matches policy
 #   preflight  read-only; exit 0 iff pi has >=1 key the policy accepts
 #   remove     delete drop-in + watchdog for this boot, reload sshd
+#   passwords  on|off|status: toggle password SSH login (persists across reboot).
+#              'off' needs a pi key + typed confirmation (or --yes). Auto-reverts
+#              to 'on' if pi's last usable key disappears.
 #
 # Exit: 0 ok | 1 sshd -t failed (rolled back) | 2 effective config != policy
-#       3 usage/env | 4 preflight: no policy-compatible key for pi
+#       3 usage/env | 4 key gate: no policy-compatible key for pi | 5 aborted by user
 
 set -Eeuo pipefail
 umask 022
@@ -33,6 +36,7 @@ readonly LOCK=/run/lock/$NAME.lock
 readonly MIN_RSA_BITS=3072
 readonly AUTH_KEY_FILES=(/home/pi/.ssh/authorized_keys /root/.ssh/authorized_keys)
 readonly HOST_RSA_PUB=/etc/ssh/ssh_host_rsa_key.pub
+readonly PW_STATE=/home/pi/.firewalla/config/ssh-hardening.passwords   # persistent; 'off' or absent
 
 # Policy in preference order; filtered to what the local OpenSSH supports so one
 # script works across Firewalla firmware (ML-KEM needs 9.9+, sntrup 8.5+).
@@ -114,6 +118,11 @@ build_dropin() {
         printf 'RequiredRSASize %s\n' "$MIN_RSA_BITS"
     fi
     # DHEat mitigation: cap unauthenticated connections (PerSource* needs OpenSSH 9.8+)
+    if passwords_disabled; then
+        printf 'PasswordAuthentication no\n'
+        if probe KbdInteractiveAuthentication=no; then printf 'KbdInteractiveAuthentication no\n'
+        else printf 'ChallengeResponseAuthentication no\n'; fi
+    fi
     printf 'MaxStartups 10:30:60\n'
     if probe PerSourceMaxStartups=3 && probe PerSourceNetBlockSize=32:128; then
         printf 'PerSourceMaxStartups 3\nPerSourceNetBlockSize 32:128\n'
@@ -291,9 +300,61 @@ EOF
 # require_pi_key — gate for apply/enforce: refuse to harden until key login exists.
 require_pi_key() {
     has_pi_key && return 0
+    if [[ -f $DROPIN ]] && grep -qx 'PasswordAuthentication no' "$DROPIN"; then
+        # Safety valve: never leave password login off with no usable key.
+        rm -f "$DROPIN"
+        if sshd -t; then reload_sshd; fi
+        log crit "pi has no usable key while passwords were off: drop-in removed, password login restored"
+    fi
     log err "no policy-compatible key for pi; hardening not applied"
     key_howto
     exit 4
+}
+
+# passwords_disabled — true if the user opted out of password login (state survives reboot).
+passwords_disabled() { [[ -f $PW_STATE ]] && [[ $(<"$PW_STATE") == off ]]; }
+
+# passwords_cmd on|off|status [--yes] — toggle password SSH login, with lockout warning on 'off'.
+passwords_cmd() {
+    local action=${1:-status} yes=${2:-} reply
+    case $action in
+        status)
+            if passwords_disabled; then echo "configured: off"; else echo "configured: on"; fi
+            sshd -T 2>/dev/null | grep -iE '^(passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication) ' | sed 's/^/effective:  /' || true
+            ;;
+        on)
+            rm -f "$PW_STATE"
+            log notice "password SSH login re-enabled by user"
+            require_pi_key
+            enforce
+            echo "Password login ON."
+            ;;
+        off)
+            require_pi_key
+            cat >&2 <<'WARN'
+WARNING: disabling SSH password login.
+  - If your key is lost, or authorized_keys is wiped, you may be LOCKED OUT
+    and need to reflash the Firewalla.
+  - Firewalla Remote Support most likely relies on password login. Run
+    'ssh-hardening.sh passwords on' BEFORE asking Firewalla for support.
+  - Keep this session open and test a NEW key login before logging out.
+  - Safety valve: if pi's last usable key disappears, the watchdog turns
+    password login back on automatically.
+WARN
+            if [[ $yes != --yes ]]; then
+                [[ -t 0 ]] || die 5 "refusing without a terminal; pass --yes to confirm"
+                read -r -p "Type 'disable' to continue: " reply
+                [[ $reply == disable ]] || { echo "Aborted; nothing changed."; exit 5; }
+            fi
+            printf 'off\n' >"$PW_STATE.tmp"
+            chown pi:pi "$PW_STATE.tmp" 2>/dev/null || true
+            mv -f "$PW_STATE.tmp" "$PW_STATE"
+            log warning "password SSH login disabled by user"
+            enforce
+            echo "Password login OFF. Test a new key login now."
+            ;;
+        *) usage >&2; exit 3 ;;
+    esac
 }
 
 # password_advisory — report (never change) password/keyboard-interactive auth status.
@@ -304,7 +365,7 @@ password_advisory() {
     log info "password SSH login is enabled (advisory only; not changed)"
     cat >&2 <<'EOF'
 
-NOTE: SSH password login is still ENABLED. This script does not change it.
+NOTE: SSH password login is ENABLED (script default: left on).
   You may want key-only login (PasswordAuthentication no), but consider first:
   - Lockout: if your key is lost or authorized_keys is wiped, the only way
     back in may be reflashing the box.
@@ -313,7 +374,8 @@ NOTE: SSH password login is still ENABLED. This script does not change it.
     login. Turning passwords off will likely break Remote Support.
   - Firewalla already randomizes the pi password on reboot, and this script
     rate-limits unauthenticated connections (MaxStartups/PerSource*).
-  See CONFIGURATION.md "Password login" before changing it.
+  To disable: ssh-hardening.sh passwords off   (undo: passwords on)
+  See CONFIGURATION.md "Password login" first.
 EOF
 }
 
@@ -338,8 +400,8 @@ usage() { awk '/^# Usage:/{p=1} p&&!/^#/{exit} p{sub(/^# ?/,""); print}' "$0"; }
 main() {
     local mode=${1:-apply}
     [[ $mode == -h || $mode == --help ]] && { usage; exit 0; }
-    [[ $mode =~ ^(apply|enforce|check|preflight|remove)$ ]] || { usage >&2; exit 3; }
-    (( EUID == 0 )) || exec sudo -n -- "$(readlink -f "$0")" "$mode"
+    [[ $mode =~ ^(apply|enforce|check|preflight|remove|passwords)$ ]] || { usage >&2; exit 3; }
+    (( EUID == 0 )) || exec sudo -n -- "$(readlink -f "$0")" "$mode" "${@:2}"
     command -v sshd >/dev/null || die 3 "sshd not found"
 
     trap 'on_err $LINENO' ERR
@@ -348,10 +410,11 @@ main() {
     flock -w 60 9 || die 3 "lock busy: $LOCK"
 
     case $mode in
-        apply)   require_pi_key; enforce; install_watchdog; [[ -t 2 ]] && password_advisory ;;
+        apply)   require_pi_key; enforce; install_watchdog; if [[ -t 2 ]] && ! passwords_disabled; then password_advisory; fi ;;
         enforce) require_pi_key; enforce ;;
         check)   check ;;
         preflight) preflight ;;
+        passwords) passwords_cmd "${@:2}" ;;
         remove)  remove ;;
     esac
 }

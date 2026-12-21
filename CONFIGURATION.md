@@ -43,13 +43,26 @@ Run `ssh-hardening.sh preflight` to see each key's verdict (`OK` / `WEAK` / `BLO
 
 ## Password login
 
-`apply` (interactive), `check` and `preflight` print a note if `PasswordAuthentication` or `KbdInteractiveAuthentication` is still `yes`. The script **never changes them**, for these reasons:
+Password login is left **on** by default. `apply` (interactive), `check` and `preflight` print a note while it's enabled. Think about these points before you turn it off:
 
 - **Lockout.** With key-only login, losing your key or having `authorized_keys` wiped can leave reflashing as the only way back in.
 - **Firewalla Remote Support.** Turning on Remote Support in the app shows a one-time credential that you give to support. Firewalla says there is no permanent support connection, and the credential resets when you turn the feature off. Using Remote Support also resets the `pi` SSH password ([Firewalla: Remote Support](https://help.firewalla.com/hc/en-us/articles/115004705654-Tutorial-Support), [Firewalla: SSH access](https://help.firewalla.com/hc/en-us/articles/115004397274)). Firewalla doesn't document exactly how that credential is checked on the box. The password reset suggests password-based SSH over a tunnel, so disabling passwords will likely break Remote Support. This script doesn't touch the Remote Support mechanism, and it can't promise to block or allow it.
 - **Existing mitigations.** Firewalla rotates the `pi` password on reboot. This script also rate-limits unauthenticated connections.
 
-If you still want key-only login, add your own `post_main.d` script that writes a drop-in that sorts **after** `00-` (for example, `10-no-passwords.conf` with `PasswordAuthentication no` and `KbdInteractiveAuthentication no`). Test a new key login before you log out. Reverse it before asking Firewalla for Remote Support.
+### Toggle (safety valve)
+
+```bash
+ssh-hardening.sh passwords status        # configured vs. effective
+ssh-hardening.sh passwords off           # warns, then asks you to type 'disable'
+ssh-hardening.sh passwords off --yes     # non-interactive
+ssh-hardening.sh passwords on            # restore Firewalla's default
+```
+
+- `off` is refused unless `pi` has a policy-compatible key (the key gate). It sets `PasswordAuthentication no` and `KbdInteractiveAuthentication no` (or `ChallengeResponseAuthentication no` on older OpenSSH).
+- The choice is saved in `~/.firewalla/config/ssh-hardening.passwords`, so it survives reboots and firmware updates.
+- **Auto-revert:** If `pi`'s last usable key disappears while passwords are off, the watchdog removes the drop-in and turns password login back on. It logs this at `crit`. Once a key comes back, `off` is re-applied.
+- Run `passwords on` **before** requesting Firewalla Remote Support.
+- Keep your current session open and test a new key login before you log out.
 
 ## Watchdog
 
@@ -60,7 +73,7 @@ If you still want key-only login, add your own `post_main.d` script that writes 
 ## Modes and exit codes
 
 ```
-ssh-hardening.sh [apply|enforce|check|preflight|remove|-h]
+ssh-hardening.sh [apply|enforce|check|preflight|remove|passwords on|off|status [--yes]|-h]
 ```
 | Mode | Effect |
 |---|---|
@@ -68,6 +81,7 @@ ssh-hardening.sh [apply|enforce|check|preflight|remove|-h]
 | `enforce` | Fix drift → `sshd -t` → reload → verify. Used by the watchdog |
 | `check` | Read-only. Compares every policy line with `sshd -T` |
 | `preflight` | Read-only. Lists key verdicts |
+| `passwords on\|off\|status [--yes]` | Toggle password login (see above) |
 | `remove` | Removes the drop-in and watchdog for this boot. Delete the `post_main.d` file (or run `uninstall.sh`) to make it permanent |
 
 | Exit | Meaning |
@@ -77,6 +91,7 @@ ssh-hardening.sh [apply|enforce|check|preflight|remove|-h]
 | 2 | Effective config ≠ policy (something earlier in the config overrides it) |
 | 3 | Usage or environment error |
 | 4 | Key gate: no policy-compatible key for `pi` (nothing applied) |
+| 5 | `passwords off` aborted (not confirmed, or no terminal without `--yes`) |
 
 The script re-runs itself with `sudo -n` when started as `pi`.
 

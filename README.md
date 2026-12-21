@@ -20,7 +20,7 @@ Locks the Firewalla's SSH server to post-quantum hybrid key exchange and modern-
   ssh pi@<firewalla-ip>   # must log in without the password
   ```
 - Your SSH client should be OpenSSH 9.0+ so it negotiates the PQ key exchange.
-- Password login is left **on**. The script warns you about it but doesn't disable it, because that risks lockout and likely breaks Firewalla Remote Support. See [CONFIGURATION.md](CONFIGURATION.md#password-login).
+- Password login stays **on** by default. `ssh-hardening.sh passwords off|on` toggles it, with a lockout warning and an automatic revert if your key disappears. Turning it off likely breaks Firewalla Remote Support. See [CONFIGURATION.md](CONFIGURATION.md#password-login).
 
 ## Install
 
