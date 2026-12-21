@@ -9,6 +9,12 @@
 # Format: KEY=value, one per line; '#' starts a comment. The file is PARSED,
 # never executed. Unknown keys are ignored with a warning; invalid values stop
 # the script (exit 3) without changing anything. Delete a line to get the default.
+#
+# OpenSSH version: handled automatically. Works on any Firewalla OpenSSH (8.9p1
+# on current firmware). Algorithms are filtered with `ssh -Q` and each optional
+# directive is probed with `sshd -t` on every run, so newer features (ML-KEM 9.9+,
+# RequiredRSASize 9.1+) switch on by themselves after a firmware update. Nothing
+# here needs changing for 8.9; the defaults are already the safe choice.
 
 # RSA user keys in PubkeyAcceptedAlgorithms: auto | yes | no   (default: auto)
 #   auto  RSA allowed only if sshd supports RequiredRSASize (OpenSSH 9.1+) or an
