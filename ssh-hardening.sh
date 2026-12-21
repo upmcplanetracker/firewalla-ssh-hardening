@@ -1,0 +1,422 @@
+#!/bin/bash
+# ssh-hardening.sh — enforce modern-only SSH crypto on Firewalla.
+#
+# Install: /home/pi/.firewalla/config/post_main.d/ssh-hardening.sh  (chmod 755)
+#
+# Firewalla's root FS is an overlay that resets on reboot/firmware update, so
+# this runs every boot from post_main.d. It then installs *runtime* systemd
+# units (/run, no persistent footprint) that re-enforce whenever sshd_config,
+# the drop-in dir, or authorized_keys change, plus hourly.
+#
+# Usage: ssh-hardening.sh [apply|enforce|check|preflight|remove|passwords on|off|status [--yes]|-h]
+#   apply      (default) enforce + install watchdog units     <- post_main.d
+#   enforce    fix drift, validate, reload, verify            <- watchdog
+#   check      read-only; exit 0 iff effective config matches policy
+#   preflight  read-only; exit 0 iff pi has >=1 key the policy accepts
+#   remove     delete drop-in + watchdog for this boot, reload sshd
+#   passwords  on|off|status: toggle password SSH login (persists across reboot).
+#              'off' needs a pi key + typed confirmation (or --yes). Auto-reverts
+#              to 'on' if pi's last usable key disappears.
+#
+# Exit: 0 ok | 1 sshd -t failed (rolled back) | 2 effective config != policy
+#       3 usage/env | 4 key gate: no policy-compatible key for pi | 5 aborted by user
+
+set -Eeuo pipefail
+umask 022
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+readonly NAME=firewalla-ssh-hardening
+readonly SSHD_CONFIG=/etc/ssh/sshd_config
+readonly DROPIN_DIR=/etc/ssh/sshd_config.d
+readonly DROPIN=$DROPIN_DIR/00-$NAME.conf       # 00- so no other drop-in sorts ahead (first match wins)
+readonly INCLUDE_LINE='Include /etc/ssh/sshd_config.d/*.conf'
+readonly BIN=/usr/local/sbin/$NAME              # root-owned copy executed by the units
+readonly UNIT_DIR=/run/systemd/system
+readonly LOCK=/run/lock/$NAME.lock
+readonly MIN_RSA_BITS=3072
+readonly AUTH_KEY_FILES=(/home/pi/.ssh/authorized_keys /root/.ssh/authorized_keys)
+readonly HOST_RSA_PUB=/etc/ssh/ssh_host_rsa_key.pub
+readonly PW_STATE=/home/pi/.firewalla/config/ssh-hardening.passwords   # persistent; 'off' or absent
+
+# Policy in preference order; filtered to what the local OpenSSH supports so one
+# script works across Firewalla firmware (ML-KEM needs 9.9+, sntrup 8.5+).
+readonly PREF_KEX=(mlkem768x25519-sha256 sntrup761x25519-sha512 sntrup761x25519-sha512@openssh.com
+    curve25519-sha256 curve25519-sha256@libssh.org diffie-hellman-group16-sha512 diffie-hellman-group18-sha512)
+readonly PREF_CIPHERS=(chacha20-poly1305@openssh.com aes256-gcm@openssh.com aes128-gcm@openssh.com
+    aes256-ctr aes192-ctr aes128-ctr)
+readonly PREF_MACS=(hmac-sha2-256-etm@openssh.com hmac-sha2-512-etm@openssh.com umac-128-etm@openssh.com)
+readonly PREF_HOSTKEY=(ssh-ed25519 rsa-sha2-512 rsa-sha2-256)
+readonly PREF_PUBKEY=(ssh-ed25519 sk-ssh-ed25519@openssh.com rsa-sha2-512 rsa-sha2-256)
+
+WORK=""        # temp dir holding backups for rollback
+ARMED=0        # 1 while live files are being modified
+
+# log LEVEL MSG... — syslog (journalctl -t firewalla-ssh-hardening) + stderr when interactive.
+log() {
+    local lvl=$1; shift
+    logger -t "$NAME" -p "auth.$lvl" -- "$*" || true
+    [[ -t 2 ]] && printf '[%s] %s\n' "$lvl" "$*" >&2
+    return 0
+}
+
+# die CODE MSG... — log and exit.
+die() { local rc=$1; shift; log err "$*"; exit "$rc"; }
+
+# supported QUERY ALG... — print comma-joined subset of ALGs listed by `ssh -Q QUERY`, in given order.
+supported() {
+    local q=$1 avail a out=(); shift
+    avail=$(ssh -Q "$q" 2>/dev/null) || return 1
+    for a in "$@"; do grep -qxF -- "$a" <<<"$avail" && out+=("$a"); done
+    (( ${#out[@]} )) || return 1
+    local IFS=,; printf '%s' "${out[*]}"
+}
+
+# probe KEY=VALUE — true if this sshd accepts the directive on top of the current config.
+probe() { sshd -t -o "$1" >/dev/null 2>&1; }
+
+# key_inventory — "TYPE BITS SOURCE" for every authorized key and the RSA host key.
+key_inventory() {
+    local f
+    for f in "${AUTH_KEY_FILES[@]}" "$HOST_RSA_PUB"; do
+        [[ -s $f ]] || continue
+        ssh-keygen -lf "$f" 2>/dev/null | awk -v src="$f" '{t=$NF; gsub(/[()]/,"",t); print t, $1, src}' || true
+    done
+}
+
+# assess_keys — set PUBKEY_SAFE / RSA_SAFE so restrictions never lock out an existing key.
+assess_keys() {
+    PUBKEY_SAFE=1 RSA_SAFE=1
+    local t b src
+    while read -r t b src; do
+        case $t in
+            ED25519|ED25519-SK) ;;
+            RSA) (( b >= MIN_RSA_BITS )) || { RSA_SAFE=0; log warning "RSA-$b key in $src < $MIN_RSA_BITS: skipping RequiredRSASize"; } ;;
+            *) PUBKEY_SAFE=0; log warning "$t key in $src: skipping PubkeyAcceptedAlgorithms to avoid lockout" ;;
+        esac
+    done < <(key_inventory)
+}
+
+# build_dropin — emit the drop-in for this host's OpenSSH and key inventory on stdout.
+build_dropin() {
+    local kex ciphers macs hka pka
+    kex=$(supported kex "${PREF_KEX[@]}")              || die 3 "no policy KEX supported by local ssh"
+    ciphers=$(supported cipher "${PREF_CIPHERS[@]}")   || die 3 "no policy cipher supported"
+    macs=$(supported mac "${PREF_MACS[@]}")            || die 3 "no policy MAC supported"
+    hka=$(supported key-sig "${PREF_HOSTKEY[@]}")      || die 3 "no policy host key alg supported"
+    pka=$(supported key-sig "${PREF_PUBKEY[@]}")       || die 3 "no policy pubkey alg supported"
+    assess_keys
+
+    printf '# Managed by %s; regenerated on boot and on drift. Do not edit.\n' "$NAME"
+    printf 'KexAlgorithms %s\n' "$kex"
+    printf 'Ciphers %s\n' "$ciphers"
+    printf 'MACs %s\n' "$macs"
+    printf 'HostKeyAlgorithms %s\n' "$hka"
+    if (( PUBKEY_SAFE )) && probe "PubkeyAcceptedAlgorithms=$pka"; then
+        printf 'PubkeyAcceptedAlgorithms %s\n' "$pka"
+    fi
+    if (( RSA_SAFE )) && probe "RequiredRSASize=$MIN_RSA_BITS"; then
+        printf 'RequiredRSASize %s\n' "$MIN_RSA_BITS"
+    fi
+    # DHEat mitigation: cap unauthenticated connections (PerSource* needs OpenSSH 9.8+)
+    if passwords_disabled; then
+        printf 'PasswordAuthentication no\n'
+        if probe KbdInteractiveAuthentication=no; then printf 'KbdInteractiveAuthentication no\n'
+        else printf 'ChallengeResponseAuthentication no\n'; fi
+    fi
+    printf 'MaxStartups 10:30:60\n'
+    if probe PerSourceMaxStartups=3 && probe PerSourceNetBlockSize=32:128; then
+        printf 'PerSourceMaxStartups 3\nPerSourceNetBlockSize 32:128\n'
+    fi
+}
+
+# ensure_include — put the Include as line 1 of sshd_config (first match wins). True if changed.
+ensure_include() {
+    [[ $(head -n1 "$SSHD_CONFIG") == "$INCLUDE_LINE" ]] && return 1
+    local tmp; tmp=$(mktemp "$SSHD_CONFIG.XXXXXX")
+    { printf '%s\n' "$INCLUDE_LINE"; grep -vxF -- "$INCLUDE_LINE" "$SSHD_CONFIG" || true; } >"$tmp"
+    chown --reference="$SSHD_CONFIG" "$tmp"; chmod --reference="$SSHD_CONFIG" "$tmp"
+    mv -f "$tmp" "$SSHD_CONFIG"
+}
+
+# rollback — restore sshd_config and the drop-in from $WORK backups.
+rollback() {
+    [[ -n $WORK && -f $WORK/sshd_config ]] || return 0
+    cp -p "$WORK/sshd_config" "$SSHD_CONFIG"
+    if [[ -f $WORK/dropin ]]; then cp -p "$WORK/dropin" "$DROPIN"; else rm -f "$DROPIN"; fi
+    ARMED=0
+    log err "rolled back sshd config"
+}
+
+on_err() { local rc=$? line=$1; (( ARMED )) && rollback; log err "failed at line $line (rc=$rc)"; exit 1; }
+cleanup() { rm -f "$DROPIN.tmp"; [[ -n $WORK ]] && rm -rf "$WORK"; return 0; }
+
+reload_sshd() {
+    if systemctl is-active --quiet ssh.service; then
+        systemctl reload ssh.service
+    elif systemctl is-active --quiet ssh.socket; then
+        :   # socket-activated: next sshd start reads the new config
+    else
+        log warning "ssh not active; config staged for next start"
+    fi
+}
+
+# verify — every directive in the drop-in must be what `sshd -T` reports as effective.
+verify() {
+    local eff key val got bad=0
+    [[ -f $DROPIN ]] || { log err "drop-in missing: $DROPIN"; return 1; }
+    [[ $(head -n1 "$SSHD_CONFIG") == "$INCLUDE_LINE" ]] || { log err "Include not at top of $SSHD_CONFIG"; bad=1; }
+    eff=$(sshd -T 2>/dev/null) || { log err "sshd -T failed"; return 1; }
+    while read -r key val; do
+        [[ -z $key || $key == \#* ]] && continue
+        if ! grep -qixF -- "$key $val" <<<"$eff"; then
+            got=$(grep -i "^$key " <<<"$eff" | cut -d' ' -f2- || true)
+            log err "drift: $key want '$val' got '${got:-<unset>}' (another config overrides?)"
+            bad=1
+        fi
+    done <"$DROPIN"
+    return "$bad"
+}
+
+# enforce — converge live config to policy; reload only when something changed.
+enforce() {
+    local changed=0 out
+    install -d -o root -g root -m 0755 "$DROPIN_DIR"
+    WORK=$(mktemp -d)
+    cp -p "$SSHD_CONFIG" "$WORK/sshd_config"
+    [[ -f $DROPIN ]] && cp -p "$DROPIN" "$WORK/dropin"
+    build_dropin >"$WORK/new.conf"
+
+    ARMED=1
+    if ! cmp -s "$WORK/new.conf" "$DROPIN"; then
+        install -o root -g root -m 0644 "$WORK/new.conf" "$DROPIN.tmp"
+        mv -f "$DROPIN.tmp" "$DROPIN"
+        changed=1
+    fi
+    ensure_include && changed=1
+
+    if (( changed )); then
+        if ! out=$(sshd -t 2>&1); then
+            rollback
+            die 1 "sshd -t rejected config: $out"
+        fi
+        reload_sshd
+        log notice "hardening applied"
+    fi
+    ARMED=0
+    verify || die 2 "effective sshd config does not match policy"
+}
+
+# install_watchdog — runtime units re-enforce on file change and hourly (gone on reboot; reinstalled by post_main.d).
+install_watchdog() {
+    install -o root -g root -m 0755 "$(readlink -f "$0")" "$BIN.tmp"
+    mv -f "$BIN.tmp" "$BIN"
+    install -d "$UNIT_DIR"
+
+    cat >"$UNIT_DIR/$NAME.service" <<EOF
+[Unit]
+Description=Re-enforce Firewalla SSH crypto hardening
+StartLimitIntervalSec=60
+StartLimitBurst=10
+
+[Service]
+Type=oneshot
+ExecStart=$BIN enforce
+PrivateTmp=yes
+ProtectHome=read-only
+NoNewPrivileges=yes
+EOF
+
+    cat >"$UNIT_DIR/$NAME.path" <<EOF
+[Unit]
+Description=Watch sshd config and authorized_keys for drift
+
+[Path]
+PathChanged=$SSHD_CONFIG
+PathChanged=$DROPIN_DIR
+$(printf 'PathChanged=%s\n' "${AUTH_KEY_FILES[@]}")
+Unit=$NAME.service
+EOF
+
+    cat >"$UNIT_DIR/$NAME.timer" <<EOF
+[Unit]
+Description=Periodic SSH hardening enforcement
+
+[Timer]
+OnActiveSec=5min
+OnUnitActiveSec=1h
+AccuracySec=1min
+Unit=$NAME.service
+EOF
+
+    systemctl daemon-reload
+    systemctl restart "$NAME.path" "$NAME.timer"
+    log info "watchdog units active"
+}
+
+remove() {
+    systemctl stop "$NAME.path" "$NAME.timer" 2>/dev/null || true
+    rm -f "$UNIT_DIR/$NAME".{service,path,timer} "$BIN"
+    systemctl daemon-reload
+    rm -f "$DROPIN"
+    if sshd -t; then reload_sshd; fi
+    log notice "removed for this boot; delete post_main.d/ssh-hardening.sh to make it permanent"
+}
+
+check() {
+    if verify; then
+        password_advisory
+        echo "PASS"; sshd -T | grep -iE '^(kexalgorithms|ciphers|macs|hostkeyalgorithms|pubkeyacceptedalgorithms|requiredrsasize|maxstartups|persource)'
+    else
+        echo "FAIL (journalctl -t $NAME)"; exit 2
+    fi
+}
+
+# has_pi_key — true if pi's authorized_keys holds >=1 key the policy accepts.
+has_pi_key() {
+    local t b src f=${AUTH_KEY_FILES[0]}
+    [[ -s $f ]] || return 1
+    while read -r t b src; do
+        [[ $src == "$f" ]] || continue
+        case $t in
+            ED25519|ED25519-SK) return 0 ;;
+            RSA) (( b >= MIN_RSA_BITS )) && return 0 ;;
+        esac
+    done < <(key_inventory)
+    return 1
+}
+
+# key_howto — instructions printed whenever the key gate stops the script.
+key_howto() {
+    cat >&2 <<EOF
+STOPPED: pi has no ED25519 or RSA>=$MIN_RSA_BITS key in ${AUTH_KEY_FILES[0]}.
+Nothing was changed. Set up key login first, from your computer (not the Firewalla):
+  ssh-keygen -t ed25519
+  ssh-copy-id pi@<firewalla-ip>
+  ssh pi@<firewalla-ip>      # must log in without the SSH password
+Then re-run: $0
+EOF
+}
+
+# require_pi_key — gate for apply/enforce: refuse to harden until key login exists.
+require_pi_key() {
+    has_pi_key && return 0
+    if [[ -f $DROPIN ]] && grep -qx 'PasswordAuthentication no' "$DROPIN"; then
+        # Safety valve: never leave password login off with no usable key.
+        rm -f "$DROPIN"
+        if sshd -t; then reload_sshd; fi
+        log crit "pi has no usable key while passwords were off: drop-in removed, password login restored"
+    fi
+    log err "no policy-compatible key for pi; hardening not applied"
+    key_howto
+    exit 4
+}
+
+# passwords_disabled — true if the user opted out of password login (state survives reboot).
+passwords_disabled() { [[ -f $PW_STATE ]] && [[ $(<"$PW_STATE") == off ]]; }
+
+# passwords_cmd on|off|status [--yes] — toggle password SSH login, with lockout warning on 'off'.
+passwords_cmd() {
+    local action=${1:-status} yes=${2:-} reply
+    case $action in
+        status)
+            if passwords_disabled; then echo "configured: off"; else echo "configured: on"; fi
+            sshd -T 2>/dev/null | grep -iE '^(passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication) ' | sed 's/^/effective:  /' || true
+            ;;
+        on)
+            rm -f "$PW_STATE"
+            log notice "password SSH login re-enabled by user"
+            require_pi_key
+            enforce
+            echo "Password login ON."
+            ;;
+        off)
+            require_pi_key
+            cat >&2 <<'WARN'
+WARNING: disabling SSH password login.
+  - If your key is lost, or authorized_keys is wiped, you may be LOCKED OUT
+    and need to reflash the Firewalla.
+  - Firewalla Remote Support most likely relies on password login. Run
+    'ssh-hardening.sh passwords on' BEFORE asking Firewalla for support.
+  - Keep this session open and test a NEW key login before logging out.
+  - Safety valve: if pi's last usable key disappears, the watchdog turns
+    password login back on automatically.
+WARN
+            if [[ $yes != --yes ]]; then
+                [[ -t 0 ]] || die 5 "refusing without a terminal; pass --yes to confirm"
+                read -r -p "Type 'disable' to continue: " reply
+                [[ $reply == disable ]] || { echo "Aborted; nothing changed."; exit 5; }
+            fi
+            printf 'off\n' >"$PW_STATE.tmp"
+            chown pi:pi "$PW_STATE.tmp" 2>/dev/null || true
+            mv -f "$PW_STATE.tmp" "$PW_STATE"
+            log warning "password SSH login disabled by user"
+            enforce
+            echo "Password login OFF. Test a new key login now."
+            ;;
+        *) usage >&2; exit 3 ;;
+    esac
+}
+
+# password_advisory — report (never change) password/keyboard-interactive auth status.
+password_advisory() {
+    local eff
+    eff=$(sshd -T 2>/dev/null) || return 0
+    grep -qiE '^(passwordauthentication|kbdinteractiveauthentication) yes' <<<"$eff" || return 0
+    log info "password SSH login is enabled (advisory only; not changed)"
+    cat >&2 <<'EOF'
+
+NOTE: SSH password login is ENABLED (script default: left on).
+  You may want key-only login (PasswordAuthentication no), but consider first:
+  - Lockout: if your key is lost or authorized_keys is wiped, the only way
+    back in may be reflashing the box.
+  - Firewalla Remote Support: support access uses a credential from the app,
+    and Firewalla resets the pi password afterwards, which points to password
+    login. Turning passwords off will likely break Remote Support.
+  - Firewalla already randomizes the pi password on reboot, and this script
+    rate-limits unauthenticated connections (MaxStartups/PerSource*).
+  To disable: ssh-hardening.sh passwords off   (undo: passwords on)
+  See CONFIGURATION.md "Password login" first.
+EOF
+}
+
+# preflight — list pi's authorized keys + RSA host key with verdicts; fail if none would be accepted.
+preflight() {
+    local t b src
+    while read -r t b src; do
+        case $t in
+            ED25519|ED25519-SK) echo "OK    $t        $src" ;;
+            RSA) if (( b >= MIN_RSA_BITS )); then echo "OK    RSA-$b   $src"
+                 else echo "WEAK  RSA-$b   $src (RequiredRSASize will be skipped while present)"; fi ;;
+            *)   echo "BLOCK $t-$b   $src (PubkeyAcceptedAlgorithms will be skipped while present)" ;;
+        esac
+    done < <(key_inventory)
+    has_pi_key || { key_howto; exit 4; }
+    echo "PASS"
+    password_advisory
+}
+
+usage() { awk '/^# Usage:/{p=1} p&&!/^#/{exit} p{sub(/^# ?/,""); print}' "$0"; }
+
+main() {
+    local mode=${1:-apply}
+    [[ $mode == -h || $mode == --help ]] && { usage; exit 0; }
+    [[ $mode =~ ^(apply|enforce|check|preflight|remove|passwords)$ ]] || { usage >&2; exit 3; }
+    (( EUID == 0 )) || exec sudo -n -- "$(readlink -f "$0")" "$mode" "${@:2}"
+    command -v sshd >/dev/null || die 3 "sshd not found"
+
+    trap 'on_err $LINENO' ERR
+    trap cleanup EXIT
+    exec 9>"$LOCK"
+    flock -w 60 9 || die 3 "lock busy: $LOCK"
+
+    case $mode in
+        apply)   require_pi_key; enforce; install_watchdog; if [[ -t 2 ]] && ! passwords_disabled; then password_advisory; fi ;;
+        enforce) require_pi_key; enforce ;;
+        check)   check ;;
+        preflight) preflight ;;
+        passwords) passwords_cmd "${@:2}" ;;
+        remove)  remove ;;
+    esac
+}
+
+main "$@"
