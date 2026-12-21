@@ -128,7 +128,7 @@ load_conf() {
     CONF_LOADED=$n
 }
 
-# log LEVEL MSG... — syslog (journalctl -t firewalla-ssh-hardening) + stderr when interactive.
+# log LEVEL MSG... — syslog (sudo journalctl -t firewalla-ssh-hardening) + stderr when interactive.
 log() {
     local lvl=$1; shift
     logger -t "$NAME" -p "auth.$lvl" -- "$*" || true
@@ -392,7 +392,7 @@ check() {
         echo "PASS"; sshd -T | grep -iE '^(kexalgorithms|ciphers|macs|hostkeyalgorithms|pubkeyacceptedalgorithms|requiredrsasize|maxstartups|persource|passwordauthentication)'
         watchdog_health || { log warning "policy OK but watchdog not healthy"; exit 6; }
     else
-        echo "FAIL (journalctl -t $NAME)"; watchdog_health || true; exit 2
+        echo "FAIL (sudo journalctl -t $NAME -b)"; watchdog_health || true; exit 2
     fi
 }
 

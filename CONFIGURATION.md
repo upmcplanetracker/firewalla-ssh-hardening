@@ -187,7 +187,7 @@ Expect `kex: algorithm: sntrup761x25519-sha512…` on today's Firewalla, or `mlk
 
 ## Troubleshooting
 
-- Logs: `journalctl -t firewalla-ssh-hardening`
+- Logs: `sudo journalctl -t firewalla-ssh-hardening -b --no-pager` (`pi` is not in `adm`/`systemd-journal`, so `sudo` is required; drop `-b` for history across boots)
 - `requiredrsasize` missing from `check` → OpenSSH is older than 9.1 (Firewalla 8.9: expected), or a sub-`MIN_RSA_BITS` RSA key is present (run `preflight`).
 - `pubkeyacceptedalgorithms` shows no `rsa-sha2-*` → this is expected in `auto` mode with no RSA user keys. Add an RSA key, or set `ALLOW_RSA_PUBKEYS=yes`.
 - `pubkeyacceptedalgorithms` missing entirely → a non-policy key type (e.g. ECDSA) is present (`preflight` shows `BLOCK`).
