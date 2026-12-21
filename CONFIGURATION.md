@@ -39,11 +39,11 @@ To change the policy, edit the `PREF_*` arrays and `MIN_RSA_BITS` at the top of 
 - **Validation:** If `sshd -t` rejects the new config, both files are restored from backup and sshd is not reloaded.
 - **Passwords:** Password login is **not** changed. Firewalla's app-managed SSH password still works.
 
-Run `ssh-hardening.sh preflight` to see each key's verdict (`OK` / `WEAK` / `BLOCK`).
+Run `ssh-hardening.sh preflight` to see each key's verdict (`OK` / `WEAK` / `BLOCK`), fingerprint and comment, with duplicates flagged. Use the fingerprint to find a weak key on your client (`ssh-keygen -lf ~/.ssh/id_rsa.pub`) before you remove its line.
 
 ## Password login
 
-Password login is left **on** by default. `apply` (interactive), `check` and `preflight` print a note while it's enabled. Think about these points before you turn it off:
+Password login is left **on** by default. `preflight` and `passwords status` print a note while it's enabled, and `check` shows the `passwordauthentication` line. Think about these points before you turn it off:
 
 - **Lockout.** With key-only login, losing your key or having `authorized_keys` wiped can leave reflashing as the only way back in.
 - **Firewalla Remote Support.** Turning on Remote Support in the app shows a one-time credential that you give to support. Firewalla says there is no permanent support connection, and the credential resets when you turn the feature off. Using Remote Support also resets the `pi` SSH password ([Firewalla: Remote Support](https://help.firewalla.com/hc/en-us/articles/115004705654-Tutorial-Support), [Firewalla: SSH access](https://help.firewalla.com/hc/en-us/articles/115004397274)). Firewalla doesn't document exactly how that credential is checked on the box. The password reset suggests password-based SSH over a tunnel, so disabling passwords will likely break Remote Support. This script doesn't touch the Remote Support mechanism, and it can't promise to block or allow it.
