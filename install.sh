@@ -40,4 +40,5 @@ Installed. Before closing this session, open a NEW terminal and confirm:
   ssh pi@<firewalla-ip>
 It re-applies on every boot and whenever sshd_config changes.
 Logs: journalctl -t firewalla-ssh-hardening
+Settings: cp ssh-hardening.conf.example ~/.firewalla/config/ssh-hardening.conf (see CONFIGURATION.md)
 EOF

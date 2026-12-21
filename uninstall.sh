@@ -39,4 +39,4 @@ fi
 
 rm -f "$PW_STATE" "$DEST"
 echo "Uninstalled. sshd is back to Firewalla's defaults (password login per Firewalla)."
-echo "Backups of authorized_keys (if any): ls -l ~/.ssh/authorized_keys.bak-*"
+echo "Left in place (delete if unwanted): ~/.ssh/authorized_keys.bak-*  ~/.firewalla/config/ssh-hardening.conf"

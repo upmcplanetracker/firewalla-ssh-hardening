@@ -39,26 +39,92 @@ readonly UNIT_DIR=/run/systemd/system
 readonly LOCK=/run/lock/$NAME.lock
 readonly INCLUDE_MARKER=/run/$NAME.include-added   # set only if the Include line was absent
 readonly ORIG_SUFFIX=.orig-ssh-hardening              # pristine snapshot; never rotated/overwritten
-readonly MIN_RSA_BITS=3072
 readonly AUTH_KEY_FILES=(/home/pi/.ssh/authorized_keys /root/.ssh/authorized_keys)
-# Number of authorized_keys.bak-* backups to keep (>=1). sudo strips the environment,
-# so change the default here (or run as root with BACKUP_KEEP=N).
-readonly BACKUP_KEEP=${BACKUP_KEEP:-7}
 readonly HOST_RSA_PUB=/etc/ssh/ssh_host_rsa_key.pub
 readonly PW_STATE=/home/pi/.firewalla/config/ssh-hardening.passwords   # persistent; 'off' or absent
 
-# Policy in preference order; filtered to what the local OpenSSH supports so one
-# script works across Firewalla firmware (ML-KEM needs 9.9+, sntrup 8.5+).
-readonly PREF_KEX=(mlkem768x25519-sha256 sntrup761x25519-sha512 sntrup761x25519-sha512@openssh.com
+readonly CONF_FILE=/home/pi/.firewalla/config/ssh-hardening.conf   # optional user overrides
+
+# ============================== USER SETTINGS ==============================
+# HOW TO CHANGE THESE (pick one):
+#
+#  1. Recommended: create /home/pi/.firewalla/config/ssh-hardening.conf with
+#     KEY=value lines (see ssh-hardening.conf.example in the repo). It survives
+#     `git pull`, ./install.sh, reboots and firmware updates. It is parsed, not
+#     executed: only the keys below are accepted, lists are space-separated.
+#       ALLOW_RSA_PUBKEYS=yes
+#       BACKUP_KEEP=14
+#       PREF_KEX="sntrup761x25519-sha512@openssh.com curve25519-sha256"
+#
+#  2. Edit the defaults below in your clone's ssh-hardening.sh, then re-run
+#     ./install.sh (it copies the script into post_main.d). Note `git pull`
+#     will then need `git stash` first. Do NOT edit the copy in post_main.d
+#     directly: the next ./install.sh overwrites it.
+#
+#  After either: run `ssh-hardening.sh enforce` (or reboot), then `check`.
+#  Never edit /etc/ssh/sshd_config.d/00-firewalla-ssh-hardening.conf: it is
+#  regenerated on every boot and on any drift.
+#
+# Algorithm lists are in preference order and are filtered at runtime to what
+# the local OpenSSH supports (ML-KEM needs 9.9+, sntrup 8.5+), so listing a
+# newer algorithm is harmless on older firmware.
+PREF_KEX=(mlkem768x25519-sha256 sntrup761x25519-sha512 sntrup761x25519-sha512@openssh.com
     curve25519-sha256 curve25519-sha256@libssh.org diffie-hellman-group16-sha512 diffie-hellman-group18-sha512)
-readonly PREF_CIPHERS=(chacha20-poly1305@openssh.com aes256-gcm@openssh.com aes128-gcm@openssh.com
+PREF_CIPHERS=(chacha20-poly1305@openssh.com aes256-gcm@openssh.com aes128-gcm@openssh.com
     aes256-ctr aes192-ctr aes128-ctr)
-readonly PREF_MACS=(hmac-sha2-256-etm@openssh.com hmac-sha2-512-etm@openssh.com umac-128-etm@openssh.com)
-readonly PREF_HOSTKEY=(ssh-ed25519 rsa-sha2-512 rsa-sha2-256)
-readonly PREF_PUBKEY=(ssh-ed25519 sk-ssh-ed25519@openssh.com rsa-sha2-512 rsa-sha2-256)
+PREF_MACS=(hmac-sha2-256-etm@openssh.com hmac-sha2-512-etm@openssh.com umac-128-etm@openssh.com)
+PREF_HOSTKEY=(ssh-ed25519 rsa-sha2-512 rsa-sha2-256)
+PREF_PUBKEY=(ssh-ed25519 sk-ssh-ed25519@openssh.com rsa-sha2-512 rsa-sha2-256)
+
+# RSA user keys in PubkeyAcceptedAlgorithms:
+#   auto  allow RSA if sshd can enforce MIN_RSA_BITS (RequiredRSASize, OpenSSH
+#         9.1+) or if an RSA user key is present; otherwise ED25519-only.
+#         Re-evaluated whenever authorized_keys changes, so adding an RSA key
+#         re-enables RSA automatically.
+#   yes   always allow RSA (any size if sshd < 9.1).
+#   no    never allow RSA. Ignored (treated as auto) unless pi has an ED25519 key.
+ALLOW_RSA_PUBKEYS=auto
+MIN_RSA_BITS=3072      # RequiredRSASize when supported; also the preflight WEAK threshold
+BACKUP_KEEP=7          # authorized_keys.bak-* backups kept by fix-crlf / restore-keys (>=1)
+# ============================ END USER SETTINGS ============================
 
 WORK=""        # temp dir holding backups for rollback
 ARMED=0        # 1 while live files are being modified
+
+# load_conf — apply KEY=value overrides from $CONF_FILE (whitelisted keys only; never executed).
+load_conf() {
+    CONF_LOADED=0
+    [[ -f $CONF_FILE ]] || return 0
+    local line key val n=0
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
+        [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
+        [[ $line =~ ^[[:space:]]*([A-Z_]+)[[:space:]]*=[[:space:]]*(.*)$ ]] \
+            || { log warning "$CONF_FILE: ignoring malformed line: $line"; continue; }
+        key=${BASH_REMATCH[1]} val=${BASH_REMATCH[2]}
+        val=${val%%[[:space:]]#*}                      # strip trailing comment
+        val=${val%"${val##*[![:space:]]}"}             # strip trailing space
+        [[ $val =~ ^\"(.*)\"$ || $val =~ ^\'(.*)\'$ ]] && val=${BASH_REMATCH[1]}
+        case $key in
+            PREF_KEX|PREF_CIPHERS|PREF_MACS|PREF_HOSTKEY|PREF_PUBKEY)
+                [[ $val =~ ^[a-z0-9@._,[:space:]-]+$ ]] || die 3 "$CONF_FILE: bad algorithm list for $key"
+                # shellcheck disable=SC2229  # intentional: read into the array named by $key
+                read -r -a "$key" <<<"${val//,/ }" ;;
+            ALLOW_RSA_PUBKEYS)
+                [[ $val =~ ^(auto|yes|no)$ ]] || die 3 "$CONF_FILE: ALLOW_RSA_PUBKEYS must be auto|yes|no"
+                ALLOW_RSA_PUBKEYS=$val ;;
+            MIN_RSA_BITS)
+                if ! [[ $val =~ ^[0-9]+$ ]] || (( val < 2048 )); then die 3 "$CONF_FILE: MIN_RSA_BITS must be >= 2048"; fi
+                MIN_RSA_BITS=$val ;;
+            BACKUP_KEEP)
+                [[ $val =~ ^[1-9][0-9]*$ ]] || die 3 "$CONF_FILE: BACKUP_KEEP must be >= 1"
+                BACKUP_KEEP=$val ;;
+            *) log warning "$CONF_FILE: unknown setting $key ignored"; continue ;;
+        esac
+        n=$((n + 1))
+    done <"$CONF_FILE"
+    CONF_LOADED=$n
+}
 
 # log LEVEL MSG... — syslog (journalctl -t firewalla-ssh-hardening) + stderr when interactive.
 log() {
@@ -92,14 +158,15 @@ key_inventory() {
     done
 }
 
-# assess_keys — set PUBKEY_SAFE / RSA_SAFE so restrictions never lock out an existing key.
+# assess_keys — set PUBKEY_SAFE / RSA_SAFE / RSA_USER_KEYS / PI_ED25519 so restrictions never lock out a key.
 assess_keys() {
-    PUBKEY_SAFE=1 RSA_SAFE=1
+    PUBKEY_SAFE=1 RSA_SAFE=1 RSA_USER_KEYS=0 PI_ED25519=0
     local t b src
     while read -r t b src _; do
         case $t in
-            ED25519|ED25519-SK) ;;
-            RSA) (( b >= MIN_RSA_BITS )) || { RSA_SAFE=0; log warning "RSA-$b key in $src < $MIN_RSA_BITS: skipping RequiredRSASize"; } ;;
+            ED25519|ED25519-SK) [[ $src == "${AUTH_KEY_FILES[0]}" ]] && PI_ED25519=1 ;;
+            RSA) [[ $src == "$HOST_RSA_PUB" ]] || RSA_USER_KEYS=1
+                 (( b >= MIN_RSA_BITS )) || { RSA_SAFE=0; log warning "RSA-$b key in $src < $MIN_RSA_BITS: skipping RequiredRSASize"; } ;;
             *) PUBKEY_SAFE=0; log warning "$t key in $src: skipping PubkeyAcceptedAlgorithms to avoid lockout" ;;
         esac
     done < <(key_inventory)
@@ -112,8 +179,22 @@ build_dropin() {
     ciphers=$(supported cipher "${PREF_CIPHERS[@]}")   || die 3 "no policy cipher supported"
     macs=$(supported mac "${PREF_MACS[@]}")            || die 3 "no policy MAC supported"
     hka=$(supported key-sig "${PREF_HOSTKEY[@]}")      || die 3 "no policy host key alg supported"
-    pka=$(supported key-sig "${PREF_PUBKEY[@]}")       || die 3 "no policy pubkey alg supported"
     assess_keys
+    local req_rsa=0 allow_rsa=1 a pk=()
+    probe "RequiredRSASize=$MIN_RSA_BITS" && req_rsa=1
+    (( req_rsa )) || log info "RequiredRSASize unsupported by $(ssh -V 2>&1 | cut -d, -f1) (needs OpenSSH 9.1+)"
+    case $ALLOW_RSA_PUBKEYS in
+        yes) allow_rsa=1 ;;
+        no)  if (( PI_ED25519 )); then allow_rsa=0
+             else log warning "ALLOW_RSA_PUBKEYS=no ignored: pi has no ED25519 key (treating as auto)"
+                  (( req_rsa || RSA_USER_KEYS )) || allow_rsa=0; fi ;;
+        *)   (( req_rsa || RSA_USER_KEYS )) || allow_rsa=0 ;;
+    esac
+    (( allow_rsa )) || log info "no RSA user keys and no RequiredRSASize: PubkeyAcceptedAlgorithms is ED25519-only"
+    for a in "${PREF_PUBKEY[@]}"; do
+        (( allow_rsa )) || [[ $a != rsa-* ]] && pk+=("$a")
+    done
+    pka=$(supported key-sig "${pk[@]}")                || die 3 "no policy pubkey alg supported"
 
     printf '# Managed by %s; regenerated on boot and on drift. Do not edit.\n' "$NAME"
     printf 'KexAlgorithms %s\n' "$kex"
@@ -123,7 +204,7 @@ build_dropin() {
     if (( PUBKEY_SAFE )) && probe "PubkeyAcceptedAlgorithms=$pka"; then
         printf 'PubkeyAcceptedAlgorithms %s\n' "$pka"
     fi
-    if (( RSA_SAFE )) && probe "RequiredRSASize=$MIN_RSA_BITS"; then
+    if (( allow_rsa && RSA_SAFE && req_rsa )); then
         printf 'RequiredRSASize %s\n' "$MIN_RSA_BITS"
     fi
     # DHEat mitigation: cap unauthenticated connections (PerSource* needs OpenSSH 9.8+)
@@ -281,6 +362,7 @@ remove() {
 
 check() {
     if verify; then
+        if (( CONF_LOADED )); then echo "config: $CONF_LOADED override(s) from $CONF_FILE"; fi
         echo "PASS"; sshd -T | grep -iE '^(kexalgorithms|ciphers|macs|hostkeyalgorithms|pubkeyacceptedalgorithms|requiredrsasize|maxstartups|persource|passwordauthentication)'
     else
         echo "FAIL (journalctl -t $NAME)"; exit 2
@@ -491,7 +573,7 @@ preflight() {
         seen[$src $fp]=1
         printf '%-7s  %-11s  %-50s  %s%s\n' "$verdict" "$t-$b" "$fp" "${comment:-<no comment>}" "$note"
     done < <(key_inventory)
-    (( weak ))  && echo "WEAK : RSA < $MIN_RSA_BITS bits -> RequiredRSASize skipped. Remove/replace that key to enable it."
+    (( weak ))  && echo "WEAK : RSA < $MIN_RSA_BITS bits -> RequiredRSASize (OpenSSH 9.1+) / ED25519-only mode skipped. Remove/replace that key."
     (( dup ))   && echo "DUP  : same key listed more than once; harmless, safe to prune."
     (( block )) && echo "BLOCK: non-policy key type -> PubkeyAcceptedAlgorithms skipped. Remove/replace to enable it."
     local f n
@@ -511,8 +593,9 @@ main() {
     local mode=${1:-apply}
     [[ $mode == -h || $mode == --help ]] && { usage; exit 0; }
     [[ $mode =~ ^(apply|enforce|check|preflight|fix-crlf|restore-keys|remove|passwords)$ ]] || { usage >&2; exit 3; }
-    [[ $BACKUP_KEEP =~ ^[1-9][0-9]*$ ]] || die 3 "BACKUP_KEEP must be >= 1 (got '$BACKUP_KEEP')"
     (( EUID == 0 )) || exec sudo -n -- "$(readlink -f "$0")" "$mode" "${@:2}"
+    load_conf
+    readonly PREF_KEX PREF_CIPHERS PREF_MACS PREF_HOSTKEY PREF_PUBKEY ALLOW_RSA_PUBKEYS MIN_RSA_BITS BACKUP_KEEP
     command -v sshd >/dev/null || die 3 "sshd not found"
 
     trap 'on_err $LINENO' ERR
