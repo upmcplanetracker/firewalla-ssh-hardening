@@ -298,9 +298,15 @@ enforce() {
 }
 
 # install_watchdog — runtime units re-enforce on file change and hourly (gone on reboot; reinstalled by post_main.d).
-install_watchdog() {
+# install_bin — refresh the root-owned copy the watchdog runs. Must happen BEFORE enforce:
+# enforce's writes trigger the .path unit, and a stale (older) copy would regenerate
+# the old policy over the new one during upgrades.
+install_bin() {
     install -o root -g root -m 0755 "$(readlink -f "$0")" "$BIN.tmp"
     mv -f "$BIN.tmp" "$BIN"
+}
+
+install_watchdog() {
     install -d "$UNIT_DIR"
 
     cat >"$UNIT_DIR/$NAME.service" <<EOF
@@ -604,7 +610,7 @@ main() {
     flock -w 60 9 || die 3 "lock busy: $LOCK"
 
     case $mode in
-        apply)   snapshot_originals; require_pi_key; enforce; install_watchdog ;;
+        apply)   snapshot_originals; require_pi_key; install_bin; enforce; install_watchdog ;;
         enforce) require_pi_key; enforce ;;
         check)   check ;;
         preflight) preflight ;;
