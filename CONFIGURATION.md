@@ -64,6 +64,19 @@ ssh-hardening.sh passwords on            # restore Firewalla's default
 - Run `passwords on` **before** requesting Firewalla Remote Support.
 - Keep your current session open and test a new key login before you log out.
 
+## CRLF line endings and backups
+
+Keys pasted from Windows can leave `\r` at the end of `authorized_keys` lines. sshd still accepts them, but edits like `sed '/comment$/d'` silently miss those lines. `preflight` reports any file that contains them.
+
+`fix-crlf` handles each `authorized_keys` file that has CRs:
+1. It copies the file to `authorized_keys.bak-YYYYMMDD-HHMMSS`, keeping owner and mode.
+2. It strips the `\r` characters in place with an atomic rewrite.
+3. It keeps only the newest **`BACKUP_KEEP`** (default **7**) `authorized_keys.bak-*` files, sorted by modification time. That includes backups you made by hand with the same prefix.
+
+To change the limit, edit `readonly BACKUP_KEEP=${BACKUP_KEEP:-7}` near the top of the script. `sudo` strips environment variables, so `BACKUP_KEEP=N ./ssh-hardening.sh …` only takes effect when run as root. Values below 1 are rejected.
+
+The script makes no other persistent backups. The rollback copies of `sshd_config` are temporary and deleted on exit.
+
 ## Watchdog
 
 - `firewalla-ssh-hardening.path` fires when `sshd_config`, `sshd_config.d/` or either `authorized_keys` file changes.
@@ -73,7 +86,7 @@ ssh-hardening.sh passwords on            # restore Firewalla's default
 ## Modes and exit codes
 
 ```
-ssh-hardening.sh [apply|enforce|check|preflight|remove|passwords on|off|status [--yes]|-h]
+ssh-hardening.sh [apply|enforce|check|preflight|fix-crlf|remove|passwords on|off|status [--yes]|-h]
 ```
 | Mode | Effect |
 |---|---|
@@ -81,6 +94,7 @@ ssh-hardening.sh [apply|enforce|check|preflight|remove|passwords on|off|status [
 | `enforce` | Fix drift → `sshd -t` → reload → verify. Used by the watchdog |
 | `check` | Read-only. Compares every policy line with `sshd -T` |
 | `preflight` | Read-only. Lists key verdicts |
+| `fix-crlf` | Strips Windows `\r` line endings from `authorized_keys` after making a rotated backup (see below) |
 | `passwords on\|off\|status [--yes]` | Toggle password login (see above) |
 | `remove` | Removes the drop-in and watchdog for this boot. Delete the `post_main.d` file (or run `uninstall.sh`) to make it permanent |
 

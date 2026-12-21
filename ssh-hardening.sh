@@ -8,11 +8,13 @@
 # units (/run, no persistent footprint) that re-enforce whenever sshd_config,
 # the drop-in dir, or authorized_keys change, plus hourly.
 #
-# Usage: ssh-hardening.sh [apply|enforce|check|preflight|remove|passwords on|off|status [--yes]|-h]
+# Usage: ssh-hardening.sh [apply|enforce|check|preflight|fix-crlf|remove|passwords on|off|status [--yes]|-h]
 #   apply      (default) enforce + install watchdog units     <- post_main.d
 #   enforce    fix drift, validate, reload, verify            <- watchdog
 #   check      read-only; exit 0 iff effective config matches policy
 #   preflight  read-only; exit 0 iff pi has >=1 key the policy accepts
+#   fix-crlf   strip Windows CR line endings from authorized_keys (backup first,
+#              newest BACKUP_KEEP backups kept)
 #   remove     delete drop-in + watchdog for this boot, reload sshd
 #   passwords  on|off|status: toggle password SSH login (persists across reboot).
 #              'off' needs a pi key + typed confirmation (or --yes). Auto-reverts
@@ -35,6 +37,9 @@ readonly UNIT_DIR=/run/systemd/system
 readonly LOCK=/run/lock/$NAME.lock
 readonly MIN_RSA_BITS=3072
 readonly AUTH_KEY_FILES=(/home/pi/.ssh/authorized_keys /root/.ssh/authorized_keys)
+# Number of authorized_keys.bak-* backups to keep (>=1). sudo strips the environment,
+# so change the default here (or run as root with BACKUP_KEEP=N).
+readonly BACKUP_KEEP=${BACKUP_KEEP:-7}
 readonly HOST_RSA_PUB=/etc/ssh/ssh_host_rsa_key.pub
 readonly PW_STATE=/home/pi/.firewalla/config/ssh-hardening.passwords   # persistent; 'off' or absent
 
@@ -378,6 +383,45 @@ NOTE: SSH password login is ENABLED (script default: left on).
 EOF
 }
 
+# crlf_count FILE — number of lines ending in CR (Windows line endings).
+crlf_count() { grep -c $'\r$' -- "$1" 2>/dev/null || true; }
+
+# prune_backups FILE — keep only the newest BACKUP_KEEP FILE.bak-* copies.
+prune_backups() {
+    local f=$1 old
+    mapfile -t old < <(find "$(dirname -- "$f")" -maxdepth 1 -type f -name "$(basename -- "$f").bak-*" -printf '%T@\t%p\n' \
+        | sort -rn | tail -n +$((BACKUP_KEEP + 1)) | cut -f2-)
+    (( ${#old[@]} )) || return 0
+    rm -f -- "${old[@]}"
+    log info "pruned ${#old[@]} old backup(s) of $f (keeping $BACKUP_KEEP)"
+}
+
+# backup_file FILE — timestamped copy (owner/mode kept), then rotate. Prints the backup path.
+backup_file() {
+    local f=$1 bak
+    bak="$f.bak-$(date +%Y%m%d-%H%M%S)"
+    cp --preserve=mode,ownership -- "$f" "$bak"   # not timestamps: rotation sorts by mtime
+    prune_backups "$f"
+    printf '%s' "$bak"
+}
+
+# fix_crlf — strip CR line endings from authorized_keys files, backing each up first.
+fix_crlf() {
+    local f n tmp bak
+    for f in "${AUTH_KEY_FILES[@]}"; do
+        [[ -f $f ]] || continue
+        n=$(crlf_count "$f")
+        if (( n == 0 )); then echo "OK     $f: no CRLF lines"; continue; fi
+        bak=$(backup_file "$f")
+        tmp=$(mktemp "$f.XXXXXX")
+        sed 's/\r$//' -- "$f" >"$tmp"
+        chown --reference="$f" "$tmp"; chmod --reference="$f" "$tmp"
+        mv -f -- "$tmp" "$f"
+        echo "FIXED  $f: $n CRLF line(s) stripped; backup $bak (keeping newest $BACKUP_KEEP)"
+        log notice "stripped CRLF from $n line(s) in $f; backup $bak"
+    done
+}
+
 # preflight — list pi's authorized keys + RSA host key with verdicts; fail if none would be accepted.
 preflight() {
     local t b src fp comment verdict note weak=0 block=0 dup=0
@@ -398,6 +442,12 @@ preflight() {
     (( weak ))  && echo "WEAK : RSA < $MIN_RSA_BITS bits -> RequiredRSASize skipped. Remove/replace that key to enable it."
     (( dup ))   && echo "DUP  : same key listed more than once; harmless, safe to prune."
     (( block )) && echo "BLOCK: non-policy key type -> PubkeyAcceptedAlgorithms skipped. Remove/replace to enable it."
+    local f n
+    for f in "${AUTH_KEY_FILES[@]}"; do
+        [[ -f $f ]] || continue
+        n=$(crlf_count "$f")
+        (( n )) && echo "CRLF : $f has $n line(s) with Windows line endings (breaks line-end matching in edits). Fix: ssh-hardening.sh fix-crlf"
+    done
     has_pi_key || { key_howto; exit 4; }
     echo "PASS"
     password_advisory
@@ -408,7 +458,8 @@ usage() { awk '/^# Usage:/{p=1} p&&!/^#/{exit} p{sub(/^# ?/,""); print}' "$0"; }
 main() {
     local mode=${1:-apply}
     [[ $mode == -h || $mode == --help ]] && { usage; exit 0; }
-    [[ $mode =~ ^(apply|enforce|check|preflight|remove|passwords)$ ]] || { usage >&2; exit 3; }
+    [[ $mode =~ ^(apply|enforce|check|preflight|fix-crlf|remove|passwords)$ ]] || { usage >&2; exit 3; }
+    [[ $BACKUP_KEEP =~ ^[1-9][0-9]*$ ]] || die 3 "BACKUP_KEEP must be >= 1 (got '$BACKUP_KEEP')"
     (( EUID == 0 )) || exec sudo -n -- "$(readlink -f "$0")" "$mode" "${@:2}"
     command -v sshd >/dev/null || die 3 "sshd not found"
 
@@ -422,6 +473,7 @@ main() {
         enforce) require_pi_key; enforce ;;
         check)   check ;;
         preflight) preflight ;;
+        fix-crlf)  fix_crlf ;;
         passwords) passwords_cmd "${@:2}" ;;
         remove)  remove ;;
     esac
