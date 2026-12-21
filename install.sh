@@ -39,6 +39,6 @@ cat <<'EOF'
 Installed. Before closing this session, open a NEW terminal and confirm:
   ssh pi@<firewalla-ip>
 It re-applies on every boot and whenever sshd_config changes.
-Logs: journalctl -t firewalla-ssh-hardening
+Logs: sudo journalctl -t firewalla-ssh-hardening -b --no-pager
 Settings: cp ssh-hardening.conf.example ~/.firewalla/config/ssh-hardening.conf (see CONFIGURATION.md)
 EOF
