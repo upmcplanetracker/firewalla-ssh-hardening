@@ -8,14 +8,16 @@
 # units (/run, no persistent footprint) that re-enforce whenever sshd_config,
 # the drop-in dir, or authorized_keys change, plus hourly.
 #
-# Usage: ssh-hardening.sh [apply|enforce|check|preflight|fix-crlf|remove|passwords on|off|status [--yes]|-h]
+# Usage: ssh-hardening.sh [apply|enforce|check|preflight|fix-crlf|restore-keys [--yes]|remove|passwords on|off|status [--yes]|-h]
 #   apply      (default) enforce + install watchdog units     <- post_main.d
 #   enforce    fix drift, validate, reload, verify            <- watchdog
 #   check      read-only; exit 0 iff effective config matches policy
 #   preflight  read-only; exit 0 iff pi has >=1 key the policy accepts
 #   fix-crlf   strip Windows CR line endings from authorized_keys (backup first,
 #              newest BACKUP_KEEP backups kept)
-#   remove     delete drop-in + watchdog for this boot, reload sshd
+#   restore-keys  put back authorized_keys.orig-ssh-hardening (pristine copy taken on
+#              first run); current file is backed up first. Used by uninstall.sh
+#   remove     delete drop-in + watchdog (+ Include line if we added it), reload sshd
 #   passwords  on|off|status: toggle password SSH login (persists across reboot).
 #              'off' needs a pi key + typed confirmation (or --yes). Auto-reverts
 #              to 'on' if pi's last usable key disappears.
@@ -35,6 +37,8 @@ readonly INCLUDE_LINE='Include /etc/ssh/sshd_config.d/*.conf'
 readonly BIN=/usr/local/sbin/$NAME              # root-owned copy executed by the units
 readonly UNIT_DIR=/run/systemd/system
 readonly LOCK=/run/lock/$NAME.lock
+readonly INCLUDE_MARKER=/run/$NAME.include-added   # set only if the Include line was absent
+readonly ORIG_SUFFIX=.orig-ssh-hardening              # pristine snapshot; never rotated/overwritten
 readonly MIN_RSA_BITS=3072
 readonly AUTH_KEY_FILES=(/home/pi/.ssh/authorized_keys /root/.ssh/authorized_keys)
 # Number of authorized_keys.bak-* backups to keep (>=1). sudo strips the environment,
@@ -137,6 +141,7 @@ build_dropin() {
 # ensure_include — put the Include as line 1 of sshd_config (first match wins). True if changed.
 ensure_include() {
     [[ $(head -n1 "$SSHD_CONFIG") == "$INCLUDE_LINE" ]] && return 1
+    grep -qxF -- "$INCLUDE_LINE" "$SSHD_CONFIG" || : >"$INCLUDE_MARKER"
     local tmp; tmp=$(mktemp "$SSHD_CONFIG.XXXXXX")
     { printf '%s\n' "$INCLUDE_LINE"; grep -vxF -- "$INCLUDE_LINE" "$SSHD_CONFIG" || true; } >"$tmp"
     chown --reference="$SSHD_CONFIG" "$tmp"; chmod --reference="$SSHD_CONFIG" "$tmp"
@@ -261,8 +266,15 @@ EOF
 remove() {
     systemctl stop "$NAME.path" "$NAME.timer" 2>/dev/null || true
     rm -f "$UNIT_DIR/$NAME".{service,path,timer} "$BIN"
-    systemctl daemon-reload
+    systemctl daemon-reload || log warning "daemon-reload failed; continuing removal"
     rm -f "$DROPIN"
+    if [[ -f $INCLUDE_MARKER ]] && [[ $(head -n1 "$SSHD_CONFIG") == "$INCLUDE_LINE" ]]; then
+        local tmp; tmp=$(mktemp "$SSHD_CONFIG.XXXXXX")
+        tail -n +2 "$SSHD_CONFIG" >"$tmp"
+        chown --reference="$SSHD_CONFIG" "$tmp"; chmod --reference="$SSHD_CONFIG" "$tmp"
+        mv -f "$tmp" "$SSHD_CONFIG"
+    fi
+    rm -f "$INCLUDE_MARKER"
     if sshd -t; then reload_sshd; fi
     log notice "removed for this boot; delete post_main.d/ssh-hardening.sh to make it permanent"
 }
@@ -399,10 +411,50 @@ prune_backups() {
 # backup_file FILE — timestamped copy (owner/mode kept), then rotate. Prints the backup path.
 backup_file() {
     local f=$1 bak
-    bak="$f.bak-$(date +%Y%m%d-%H%M%S)"
+    bak="$f.bak-$(date +%Y%m%d-%H%M%S-%N)"   # ns suffix: no same-second collisions
     cp --preserve=mode,ownership -- "$f" "$bak"   # not timestamps: rotation sorts by mtime
     prune_backups "$f"
     printf '%s' "$bak"
+}
+
+# snapshot_originals — one-time pristine copy of each existing authorized_keys (never overwritten).
+snapshot_originals() {
+    local f
+    for f in "${AUTH_KEY_FILES[@]}"; do
+        [[ -f $f && ! -e $f$ORIG_SUFFIX ]] || continue
+        cp -p -- "$f" "$f$ORIG_SUFFIX"
+        log info "saved pristine copy $f$ORIG_SUFFIX"
+    done
+}
+
+# restore_keys [--yes] — put each pristine copy back; current file is backed up (rotated) first.
+restore_keys() {
+    local yes=${1:-} f o bak reply added removed any=0
+    for f in "${AUTH_KEY_FILES[@]}"; do
+        o=$f$ORIG_SUFFIX
+        [[ -f $o ]] || continue
+        any=1
+        if [[ -f $f ]] && cmp -s -- "$o" "$f"; then
+            echo "SAME   $f matches its original; nothing to restore"
+            rm -f -- "$o"; continue
+        fi
+        added=$(sort -u -- "$f" 2>/dev/null | comm -13 <(sort -u -- "$o") - | grep -c . || true)
+        removed=$(sort -u -- "$f" 2>/dev/null | comm -23 <(sort -u -- "$o") - | grep -c . || true)
+        echo "RESTORE $f <- $o"
+        echo "        lines added since install: $added (will be dropped), removed since install: $removed (will come back)"
+        if [[ $yes != --yes ]]; then
+            [[ -t 0 ]] || die 5 "refusing to restore $f without a terminal; pass --yes"
+            read -r -p "        Restore $f? [y/N] " reply
+            [[ $reply == [yY] ]] || { echo "        skipped"; continue; }
+        fi
+        [[ -f $f ]] && bak=$(backup_file "$f") && echo "        current file saved as $bak"
+        cp -p -- "$o" "$f.restore.tmp"
+        mv -f -- "$f.restore.tmp" "$f"
+        rm -f -- "$o"
+        log notice "restored $f from $o"
+        echo "        restored"
+    done
+    (( any )) || echo "No pristine copies (*$ORIG_SUFFIX) found; nothing to restore."
 }
 
 # fix_crlf — strip CR line endings from authorized_keys files, backing each up first.
@@ -458,7 +510,7 @@ usage() { awk '/^# Usage:/{p=1} p&&!/^#/{exit} p{sub(/^# ?/,""); print}' "$0"; }
 main() {
     local mode=${1:-apply}
     [[ $mode == -h || $mode == --help ]] && { usage; exit 0; }
-    [[ $mode =~ ^(apply|enforce|check|preflight|fix-crlf|remove|passwords)$ ]] || { usage >&2; exit 3; }
+    [[ $mode =~ ^(apply|enforce|check|preflight|fix-crlf|restore-keys|remove|passwords)$ ]] || { usage >&2; exit 3; }
     [[ $BACKUP_KEEP =~ ^[1-9][0-9]*$ ]] || die 3 "BACKUP_KEEP must be >= 1 (got '$BACKUP_KEEP')"
     (( EUID == 0 )) || exec sudo -n -- "$(readlink -f "$0")" "$mode" "${@:2}"
     command -v sshd >/dev/null || die 3 "sshd not found"
@@ -469,11 +521,12 @@ main() {
     flock -w 60 9 || die 3 "lock busy: $LOCK"
 
     case $mode in
-        apply)   require_pi_key; enforce; install_watchdog ;;
+        apply)   snapshot_originals; require_pi_key; enforce; install_watchdog ;;
         enforce) require_pi_key; enforce ;;
         check)   check ;;
         preflight) preflight ;;
-        fix-crlf)  fix_crlf ;;
+        fix-crlf)  snapshot_originals; fix_crlf ;;
+        restore-keys) restore_keys "${@:2}" ;;
         passwords) passwords_cmd "${@:2}" ;;
         remove)  remove ;;
     esac

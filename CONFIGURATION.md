@@ -9,6 +9,10 @@
 | `Include /etc/ssh/sshd_config.d/*.conf` on line 1 of `/etc/ssh/sshd_config` | until reboot | Firewalla's config lacks it. sshd uses the first value it reads, so the Include must come first |
 | `/usr/local/sbin/firewalla-ssh-hardening` | until reboot | Root-owned copy that the watchdog runs |
 | `/run/systemd/system/firewalla-ssh-hardening.{service,path,timer}` | until reboot | Watchdog |
+| `/run/firewalla-ssh-hardening.include-added` | until reboot | Marker. It exists only if the script **added** the Include line, so `remove` takes out only what it added |
+| `~/.ssh/authorized_keys.orig-ssh-hardening` | persistent | **Pristine copy**, taken the first time the script runs (`apply` or `fix-crlf`). Never overwritten or rotated. `uninstall.sh` restores it |
+| `~/.ssh/authorized_keys.bak-*` | persistent | Rotated backups (newest `BACKUP_KEEP` kept) |
+| `~/.firewalla/config/ssh-hardening.passwords` | persistent | Saved `passwords off` setting |
 
 Firewalla's root filesystem is an overlay that resets on reboot and firmware update. Everything except the `post_main.d` copy is recreated on each boot.
 
@@ -77,6 +81,26 @@ To change the limit, edit `readonly BACKUP_KEEP=${BACKUP_KEEP:-7}` near the top 
 
 The script makes no other persistent backups. The rollback copies of `sshd_config` are temporary and deleted on exit.
 
+## Uninstall and restoring originals
+
+```bash
+./uninstall.sh              # remove hardening, then offer to restore authorized_keys
+./uninstall.sh --yes        # restore without prompting
+./uninstall.sh --keep-keys  # remove hardening, leave authorized_keys as it is now
+```
+
+1. **sshd:** removes the drop-in and watchdog. It removes the `Include` line only if the script added it (tracked by the `/run` marker), then reloads sshd. Firewalla also resets `/etc` to stock at the next reboot anyway.
+2. **authorized_keys:** restores `authorized_keys.orig-ssh-hardening`, the copy taken before this script changed anything.
+   - It first prints how many lines were added since install (these will be dropped) and how many were removed (these will come back).
+   - The current file is saved as a rotated `.bak-*` first, so keys added since install can be recovered.
+   - Once restored, the `.orig` copy is deleted.
+3. **Persistent state:** deletes the `passwords` setting and the `post_main.d` script, so nothing re-applies at boot.
+
+**Installed before pristine copies existed?** The first run of the new version snapshots `authorized_keys` **as it is at that moment**. If you already have an earlier hand-made backup that is the real original, seed the snapshot with it **before** updating:
+```bash
+cp -p ~/.ssh/authorized_keys.bak-<date> ~/.ssh/authorized_keys.orig-ssh-hardening
+```
+
 ## Watchdog
 
 - `firewalla-ssh-hardening.path` fires when `sshd_config`, `sshd_config.d/` or either `authorized_keys` file changes.
@@ -86,7 +110,7 @@ The script makes no other persistent backups. The rollback copies of `sshd_confi
 ## Modes and exit codes
 
 ```
-ssh-hardening.sh [apply|enforce|check|preflight|fix-crlf|remove|passwords on|off|status [--yes]|-h]
+ssh-hardening.sh [apply|enforce|check|preflight|fix-crlf|restore-keys [--yes]|remove|passwords on|off|status [--yes]|-h]
 ```
 | Mode | Effect |
 |---|---|
@@ -95,8 +119,9 @@ ssh-hardening.sh [apply|enforce|check|preflight|fix-crlf|remove|passwords on|off
 | `check` | Read-only. Compares every policy line with `sshd -T` |
 | `preflight` | Read-only. Lists key verdicts |
 | `fix-crlf` | Strips Windows `\r` line endings from `authorized_keys` after making a rotated backup (see below) |
+| `restore-keys [--yes]` | Puts back `authorized_keys.orig-ssh-hardening`. Shows lines added and removed, asks first, and saves the current file as a rotated backup |
 | `passwords on\|off\|status [--yes]` | Toggle password login (see above) |
-| `remove` | Removes the drop-in and watchdog for this boot. Delete the `post_main.d` file (or run `uninstall.sh`) to make it permanent |
+| `remove` | Removes the drop-in, the watchdog and (if the script added it) the Include line, then reloads sshd, for this boot only. `uninstall.sh` makes it permanent |
 
 | Exit | Meaning |
 |---|---|

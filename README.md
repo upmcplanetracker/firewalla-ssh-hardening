@@ -32,7 +32,7 @@ cd firewalla-ssh-hardening && ./install.sh
 This copies the script to `~/.firewalla/config/post_main.d/ssh-hardening.sh`, applies it and verifies it. **Keep your current session open** and test a new login before you close it.
 
 Check status anytime: `~/.firewalla/config/post_main.d/ssh-hardening.sh check`
-Uninstall: `./uninstall.sh`
+Uninstall: `./uninstall.sh` removes the hardening and offers to restore your original `authorized_keys` (a copy saved on first install). See [CONFIGURATION.md](CONFIGURATION.md#uninstall-and-restoring-originals).
 
 Policy, safety guards, modes, exit codes and troubleshooting: **[CONFIGURATION.md](CONFIGURATION.md)**.
 
