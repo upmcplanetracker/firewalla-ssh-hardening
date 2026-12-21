@@ -74,12 +74,12 @@ supported() {
 # probe KEY=VALUE — true if this sshd accepts the directive on top of the current config.
 probe() { sshd -t -o "$1" >/dev/null 2>&1; }
 
-# key_inventory — "TYPE BITS SOURCE" for every authorized key and the RSA host key.
+# key_inventory — "TYPE BITS SOURCE FINGERPRINT COMMENT..." per authorized key and the RSA host key.
 key_inventory() {
     local f
     for f in "${AUTH_KEY_FILES[@]}" "$HOST_RSA_PUB"; do
         [[ -s $f ]] || continue
-        ssh-keygen -lf "$f" 2>/dev/null | awk -v src="$f" '{t=$NF; gsub(/[()]/,"",t); print t, $1, src}' || true
+        ssh-keygen -lf "$f" 2>/dev/null | awk -v src="$f" '{t=$NF; gsub(/[()]/,"",t); c=""; for (i=3; i<NF; i++) c=c (c?" ":"") $i; print t, $1, src, $2, c}' || true
     done
 }
 
@@ -87,7 +87,7 @@ key_inventory() {
 assess_keys() {
     PUBKEY_SAFE=1 RSA_SAFE=1
     local t b src
-    while read -r t b src; do
+    while read -r t b src _; do
         case $t in
             ED25519|ED25519-SK) ;;
             RSA) (( b >= MIN_RSA_BITS )) || { RSA_SAFE=0; log warning "RSA-$b key in $src < $MIN_RSA_BITS: skipping RequiredRSASize"; } ;;
@@ -264,8 +264,7 @@ remove() {
 
 check() {
     if verify; then
-        password_advisory
-        echo "PASS"; sshd -T | grep -iE '^(kexalgorithms|ciphers|macs|hostkeyalgorithms|pubkeyacceptedalgorithms|requiredrsasize|maxstartups|persource)'
+        echo "PASS"; sshd -T | grep -iE '^(kexalgorithms|ciphers|macs|hostkeyalgorithms|pubkeyacceptedalgorithms|requiredrsasize|maxstartups|persource|passwordauthentication)'
     else
         echo "FAIL (journalctl -t $NAME)"; exit 2
     fi
@@ -275,7 +274,7 @@ check() {
 has_pi_key() {
     local t b src f=${AUTH_KEY_FILES[0]}
     [[ -s $f ]] || return 1
-    while read -r t b src; do
+    while read -r t b src _; do
         [[ $src == "$f" ]] || continue
         case $t in
             ED25519|ED25519-SK) return 0 ;;
@@ -319,7 +318,7 @@ passwords_cmd() {
     local action=${1:-status} yes=${2:-} reply
     case $action in
         status)
-            if passwords_disabled; then echo "configured: off"; else echo "configured: on"; fi
+            if passwords_disabled; then echo "configured: off"; else echo "configured: on"; password_advisory; fi
             sshd -T 2>/dev/null | grep -iE '^(passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication) ' | sed 's/^/effective:  /' || true
             ;;
         on)
@@ -362,7 +361,7 @@ password_advisory() {
     local eff
     eff=$(sshd -T 2>/dev/null) || return 0
     grep -qiE '^(passwordauthentication|kbdinteractiveauthentication) yes' <<<"$eff" || return 0
-    log info "password SSH login is enabled (advisory only; not changed)"
+    logger -t "$NAME" -p auth.info -- "password SSH login is enabled (advisory only; not changed)" || true
     cat >&2 <<'EOF'
 
 NOTE: SSH password login is ENABLED (script default: left on).
@@ -381,15 +380,24 @@ EOF
 
 # preflight — list pi's authorized keys + RSA host key with verdicts; fail if none would be accepted.
 preflight() {
-    local t b src
-    while read -r t b src; do
+    local t b src fp comment verdict note weak=0 block=0 dup=0
+    local -A seen=()
+    printf '%-7s  %-11s  %-50s  %s\n' VERDICT KEY FINGERPRINT "COMMENT  [FILE]"
+    while read -r t b src fp comment; do
+        note=""
         case $t in
-            ED25519|ED25519-SK) echo "OK    $t        $src" ;;
-            RSA) if (( b >= MIN_RSA_BITS )); then echo "OK    RSA-$b   $src"
-                 else echo "WEAK  RSA-$b   $src (RequiredRSASize will be skipped while present)"; fi ;;
-            *)   echo "BLOCK $t-$b   $src (PubkeyAcceptedAlgorithms will be skipped while present)" ;;
+            ED25519|ED25519-SK) verdict=OK ;;
+            RSA) if (( b >= MIN_RSA_BITS )); then verdict=OK; else verdict=WEAK; weak=1; fi ;;
+            *)   verdict=BLOCK; block=1 ;;
         esac
+        [[ $src == "${AUTH_KEY_FILES[0]}" ]] || note="  [$src]"
+        if [[ -n ${seen[$src $fp]:-} ]]; then note+="  (duplicate)"; dup=1; fi
+        seen[$src $fp]=1
+        printf '%-7s  %-11s  %-50s  %s%s\n' "$verdict" "$t-$b" "$fp" "${comment:-<no comment>}" "$note"
     done < <(key_inventory)
+    (( weak ))  && echo "WEAK : RSA < $MIN_RSA_BITS bits -> RequiredRSASize skipped. Remove/replace that key to enable it."
+    (( dup ))   && echo "DUP  : same key listed more than once; harmless, safe to prune."
+    (( block )) && echo "BLOCK: non-policy key type -> PubkeyAcceptedAlgorithms skipped. Remove/replace to enable it."
     has_pi_key || { key_howto; exit 4; }
     echo "PASS"
     password_advisory
@@ -410,7 +418,7 @@ main() {
     flock -w 60 9 || die 3 "lock busy: $LOCK"
 
     case $mode in
-        apply)   require_pi_key; enforce; install_watchdog; if [[ -t 2 ]] && ! passwords_disabled; then password_advisory; fi ;;
+        apply)   require_pi_key; enforce; install_watchdog ;;
         enforce) require_pi_key; enforce ;;
         check)   check ;;
         preflight) preflight ;;
