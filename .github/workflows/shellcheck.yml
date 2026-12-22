@@ -16,4 +16,4 @@ jobs:
         with:
           persist-credentials: false
       - name: Lint
-        run: shellcheck --severity=style ./*.sh
+        run: shellcheck --severity=style ./*.sh tests/*.sh

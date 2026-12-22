@@ -26,7 +26,14 @@ bash "$SRC" preflight || exit 1   # prints key-setup steps on failure
 
 echo "== Installing $DEST"
 install -d "$DEST_DIR"
-install -m 0755 "$SRC" "$DEST"
+# Via a temp file (not *.sh, so Firewalla never runs it): a copy cut short by a full disk or a power
+# loss must not replace a working hook. bash would run a truncated one without any error.
+TMP=$(mktemp "$DEST_DIR/.ssh-hardening.XXXXXX")
+trap 'rm -f -- "$TMP"' EXIT
+install -m 0755 "$SRC" "$TMP"
+cmp -s -- "$SRC" "$TMP" || die "incomplete copy of $SRC (disk full?)"
+sync -- "$TMP"
+mv -f -- "$TMP" "$DEST"
 
 echo "== Applying"
 "$DEST" apply

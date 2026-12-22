@@ -8,9 +8,11 @@
 - [CRLF line endings and backups](#crlf-line-endings-and-backups)
 - [Uninstall and restoring originals](#uninstall-and-restoring-originals)
 - [Watchdog](#watchdog)
+- [Interrupted runs](#interrupted-runs)
 - [Modes and exit codes](#modes-and-exit-codes)
 - [Verify from a client](#verify-from-a-client)
 - [Troubleshooting](#troubleshooting)
+- [Running the tests](#running-the-tests)
 
 ## Files
 
@@ -25,6 +27,7 @@
 | `Include /etc/ssh/sshd_config.d/*.conf` on line 1 of `/etc/ssh/sshd_config` | until reboot | Firewalla's config lacks it. sshd uses the first value it reads, so the Include must come first |
 | `/usr/local/sbin/firewalla-ssh-hardening` | until reboot | Root-owned copy that the watchdog runs |
 | `/run/systemd/system/firewalla-ssh-hardening.{service,path,timer}` | until reboot | Watchdog |
+| `/run/firewalla-ssh-hardening.reload-pending` | until reboot | Marker. Exists only while the config is written but sshd hasn't been reloaded on it. The next run then reloads it |
 | `/run/firewalla-ssh-hardening.include-added` | until reboot | Marker. It exists only if the script **added** the Include line, so `remove` takes out only what it added |
 
 Firewalla's root filesystem is an overlay that resets on reboot and firmware update. Everything in `/etc`, `/usr/local` and `/run` is recreated on each boot by the `post_main.d` copy.
@@ -66,7 +69,7 @@ nano ~/.firewalla/config/ssh-hardening.conf          # uncomment / edit lines
 ```
 - The format is `KEY=value`, with lists space- or comma-separated and `#` starting a comment. Windows line endings are fine.
 - The file is **parsed, never executed**. Only the keys above are accepted.
-- Unknown keys are ignored with a warning. Invalid values stop the script (exit 3) without changing anything.
+- Unknown keys are ignored with a warning. An invalid value (or a list this OpenSSH supports nothing of) is refused: **that key's default is used, the hardening is still applied**, the error names the key and `apply`/`enforce`/`check` exit 3. A typo therefore can't leave the box unhardened after a reboot, or block `passwords on` and `remove`.
 
 **Option 2: edit the script defaults.** Edit the `USER SETTINGS` block in your clone's `ssh-hardening.sh`, then re-run `./install.sh`, which copies it into `post_main.d`. Local edits block `git pull`, so run `git stash` → `git pull` → `git stash pop` first. Don't edit the `post_main.d` copy directly: the next `./install.sh` overwrites it.
 
@@ -74,12 +77,14 @@ nano ~/.firewalla/config/ssh-hardening.conf          # uncomment / edit lines
 
 ## Lockout guards
 
-- **Key gate:** `apply` and `enforce` (and `install.sh`) **stop without changing anything** unless `pi` has at least one ED25519, ED25519-SK or RSA ≥ `MIN_RSA_BITS` key in `/home/pi/.ssh/authorized_keys`. They log the reason and print the steps for creating a key. This only checks that a key is present, not that you hold the matching private key, so always test a new login.
+- **Key gate:** `apply` and `enforce` (and `install.sh`) **stop without changing anything** unless `pi` has at least one ED25519, ED25519-SK or RSA ≥ `MIN_RSA_BITS` key in `/home/pi/.ssh/authorized_keys`. They log the reason and print the steps for creating a key.
+- **What counts as a login key:** forced-command keys (`command="..."`, such as the `ntp-ctl status` key for firewalla-nts-top's Hosts view), `cert-authority` lines and entries past their `expiry-time` don't count. Neither does anything while sshd's `StrictModes` would ignore the file (`~`, `~/.ssh` or `authorized_keys` writable by others). The check can't tell whether you hold the matching private key, so always test a new login.
 - **Key types:** If any key in `/home/pi/.ssh/authorized_keys` or `/root/.ssh/authorized_keys` is ECDSA, DSA or another non-policy type, `PubkeyAcceptedAlgorithms` is left out entirely.
 - **RSA:** In `auto` mode, any RSA user key keeps RSA accepted. `no` is ignored unless `pi` has an ED25519 key. `RequiredRSASize` is left out if any authorized RSA key, or the RSA host key, is under `MIN_RSA_BITS`.
+- **Algorithm lists:** `PubkeyAcceptedAlgorithms` is left out if your `PREF_PUBKEY` would refuse every key `pi` can log in with.
 - **Live re-check:** The watchdog watches `authorized_keys`. Adding a key relaxes the matching directive automatically.
 - **Unsupported directives:** Each optional directive is tested with `sshd -t -o …` first and dropped if this sshd doesn't accept it.
-- **Validation:** If `sshd -t` rejects the new config, both files are restored from backup and sshd is not reloaded.
+- **Validation:** The new config is checked with `sshd -t` before the live files change, and again afterwards. If the second check fails, both files are restored from backup and sshd is not reloaded.
 
 Run `ssh-hardening.sh preflight` to see each key's verdict (`OK` / `WEAK` / `BLOCK`), fingerprint and comment, with duplicates and CRLF line endings flagged. Use the fingerprint to find a key on your client (`ssh-keygen -lf ~/.ssh/id_ed25519.pub`) before you remove its line.
 
@@ -102,7 +107,8 @@ ssh-hardening.sh passwords on            # restore Firewalla's default
 
 - `off` is refused unless `pi` has a policy-compatible key (the key gate). It sets `PasswordAuthentication no` and `KbdInteractiveAuthentication no` (or `ChallengeResponseAuthentication no` on older OpenSSH).
 - The choice is saved in `~/.firewalla/config/ssh-hardening.passwords`, so it survives reboots and firmware updates.
-- **Auto-revert:** If `pi`'s last usable key disappears while passwords are off, the watchdog removes the drop-in and turns password login back on. It logs this at `crit`. Once a key comes back, `off` is re-applied.
+- **Auto-revert:** If `pi`'s last usable key disappears while passwords are off, the watchdog takes the password lines out of the drop-in and reloads sshd. The crypto policy stays. It logs this at `crit`. It first looks again for 3 seconds, so an editor that is just rewriting `authorized_keys` doesn't trigger it. Once a key comes back, `off` is re-applied.
+- If `passwords off` fails or is interrupted, the setting is not saved.
 - Run `passwords on` **before** requesting Firewalla Remote Support.
 - Keep your current session open and test a new key login before you log out.
 
@@ -113,7 +119,7 @@ Keys pasted from Windows can leave `\r` at the end of `authorized_keys` lines. s
 `fix-crlf` handles each `authorized_keys` file that has CRs:
 1. It copies the file to `authorized_keys.bak-YYYYMMDD-HHMMSS-<ns>`, keeping owner and mode.
 2. It strips the `\r` characters in place with an atomic rewrite.
-3. It keeps only the newest **`BACKUP_KEEP`** (default **7**) `authorized_keys.bak-*` files, sorted by modification time. That includes backups you made by hand with the same prefix.
+3. It keeps only the newest **`BACKUP_KEEP`** (default **7**) `authorized_keys.bak-*` files, sorted by modification time. That includes backups you made by hand with the same prefix. The backup just made is always kept, even if the clock is behind.
 
 To keep a different number of backups, set `BACKUP_KEEP=N` in `~/.firewalla/config/ssh-hardening.conf` (see [Changing settings](#changing-settings)).
 
@@ -127,11 +133,14 @@ The script makes no other persistent backups. The rollback copies of `sshd_confi
 ./uninstall.sh --keep-keys  # remove hardening, leave authorized_keys as it is now
 ```
 
+The `post_main.d` script is renamed to `ssh-hardening.sh.disabled` first, so a reboot re-applies nothing even if a later step stops. Run `uninstall.sh` again to finish.
+
 1. **sshd:** removes the drop-in and watchdog. It removes the `Include` line only if the script added it (tracked by the `/run` marker), then reloads sshd. Firewalla also resets `/etc` to stock at the next reboot anyway.
 2. **authorized_keys:** restores `authorized_keys.orig-ssh-hardening`, the copy taken before this script changed anything.
    - It first prints how many lines were added since install (these will be dropped) and how many were removed (these will come back).
    - The current file is saved as a rotated `.bak-*` first, so keys added since install can be recovered.
    - Once restored, the `.orig` copy is deleted.
+   - An original without any keys is never restored over a file that has some.
 3. **Persistent state:** deletes the `passwords` setting and the `post_main.d` script, so nothing re-applies at boot. Your `ssh-hardening.conf` and the `.bak-*` backups are left in place. Delete them yourself if you don't need them.
 
 **Installed before pristine copies existed?** The first run of the new version snapshots `authorized_keys` **as it is at that moment**. If you already have an earlier hand-made backup that is the real original, seed the snapshot with it **before** updating:
@@ -146,8 +155,18 @@ cp -p ~/.ssh/authorized_keys.bak-<date> ~/.ssh/authorized_keys.orig-ssh-hardenin
 - Both run `enforce`. It is idempotent: sshd is reloaded only when something actually changed.
 - **Survives Firewalla updates:** the units live in `/run` and the watchdog's copy in `/usr/local/sbin`, and both are recreated by `post_main.d` → `apply` on **every boot**.
 - **Self-heal:** if the `/usr/local/sbin` copy disappears while the units are still running (e.g. the overlay is reset without a reboot), the service runs the persistent `post_main.d` copy's `apply` instead, which reinstalls the copy and the units. A warning is logged.
+- **Boot without a key:** nothing is hardened, but the watchdog is installed and hardens as soon as `pi` has a login key.
+- **Revival:** systemd stops a `.path` unit after more than 10 triggers in a minute. The next hourly run starts it again.
 - **Health check:** `check` reports whether `.path` and `.timer` are active and whether the watchdog's copy matches the `post_main.d` copy. If not, it prints the fix and exits **6**.
 - Changes to `ssh-hardening.conf` are **not** watched. Run `enforce` after editing it, or wait for the next timer run.
+
+## Interrupted runs
+
+Every file is replaced by writing a complete temp file and renaming it, so a full disk, a kill or a power loss leaves the old or the new content, never half of it.
+
+- **Killed between writing the config and reloading sshd:** the next run sees the `reload-pending` marker and reloads, and `check` fails until then. (`sshd -T` reads the files, not the running daemon, so it can't notice this.)
+- **Signal (dropped SSH session, `systemctl stop`):** the config is rolled back.
+- **Two runs at once:** they take turns. `remove` also stops a queued watchdog run, which would otherwise put everything back.
 
 ## Modes and exit codes
 
@@ -168,9 +187,9 @@ ssh-hardening.sh [apply|enforce|check|preflight|fix-crlf|restore-keys [--yes]|re
 | Exit | Meaning |
 |---|---|
 | 0 | OK |
-| 1 | `sshd -t` failed, rolled back |
+| 1 | `sshd -t` failed, a file couldn't be written, or sshd couldn't be reloaded. Rolled back |
 | 2 | Effective config ≠ policy (something earlier in the config overrides it) |
-| 3 | Usage, environment or invalid `ssh-hardening.conf` value |
+| 3 | Usage or environment, or an invalid `ssh-hardening.conf` value (hardening applied, that key's default used) |
 | 4 | Key gate: no policy-compatible key for `pi` (nothing applied) |
 | 5 | Aborted: `passwords off` or `restore-keys` not confirmed, or no terminal without `--yes` |
 | 6 | `check`: policy is in effect, but the watchdog isn't running or its copy is outdated. Fix: `ssh-hardening.sh apply` |
@@ -195,3 +214,10 @@ Expect `kex: algorithm: sntrup761x25519-sha512…` on today's Firewalla, or `mlk
 - `check` exits 3 right after you edit `ssh-hardening.conf` → a value is invalid. The error names the key.
 - `check` exits 6 / prints `WATCHDOG:` lines → run `~/.firewalla/config/post_main.d/ssh-hardening.sh apply`. This is normal right after a manual `./ssh-hardening.sh apply` from the repo clone (the copies differ): use `./install.sh` instead.
 - Watchdog state: `systemctl status firewalla-ssh-hardening.path firewalla-ssh-hardening.timer`
+
+## Running the tests
+
+`tests/run-tests.sh` runs the scripts against the real `sshd` of the machine in a private mount namespace: killed runs, full disks, broken config files, a wrong clock, unusable keys. It needs root and `openssh-server`. CI runs it on Ubuntu 22.04 (OpenSSH 8.9, as on Firewalla), 24.04 and 26.04. Don't run it on the Firewalla.
+```bash
+sudo tests/run-tests.sh
+```
