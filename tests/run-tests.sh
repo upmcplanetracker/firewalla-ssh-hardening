@@ -1,0 +1,336 @@
+#!/bin/bash
+# tests/run-tests.sh — boundary tests for ssh-hardening.sh, install.sh and uninstall.sh.
+#
+# Runs the real scripts against the real sshd/ssh-keygen of this machine, in a
+# private mount namespace: /etc/ssh, /home/pi, /root/.ssh, /run and
+# /usr/local/sbin are throwaway tmpfs mounts, so nothing outside them changes.
+# systemctl and logger are stubs (first in the script's PATH). sshd is never
+# started; "reloaded" means the systemctl stub was asked to reload it.
+#
+# Usage: sudo tests/run-tests.sh            (not on the Firewalla itself)
+#        sudo SCRIPT=/path/to/other/ssh-hardening.sh tests/run-tests.sh
+# shellcheck disable=SC2317,SC2329   # tests are called through a variable
+set -uo pipefail
+
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+SCRIPT=${SCRIPT:-$REPO/ssh-hardening.sh}
+
+if (( EUID != 0 )); then echo "Run as root (sudo $0)." >&2; exit 2; fi
+if [[ -d /home/pi/.firewalla && -z ${IN_NS:-} ]]; then
+    echo "This looks like a Firewalla; run the tests somewhere else." >&2; exit 2
+fi
+if [[ -z ${IN_NS:-} ]]; then
+    mkdir -p /home/pi /root/.ssh
+    exec env IN_NS=1 SCRIPT="$SCRIPT" unshare --mount --propagation private "$0" "$@"
+fi
+
+PASS=0 FAIL=0
+ok()  { PASS=$((PASS + 1)); printf '  ok    %s\n' "$1"; }
+bad() { FAIL=$((FAIL + 1)); printf '  FAIL  %s\n' "$1"; [[ -z ${2:-} ]] || printf '%s\n' "$2" | sed 's/^/        /'; }
+check()    { local n=$1; shift; if "$@"; then ok "$n"; else bad "$n" "$(tail -n 4 "$OUT" 2>/dev/null)"; fi; }
+check_not(){ local n=$1; shift; if "$@"; then bad "$n" "$(tail -n 4 "$OUT" 2>/dev/null)"; else ok "$n"; fi; }
+check_eq() { if [[ $2 == "$3" ]]; then ok "$1"; else bad "$1" "expected: $2"$'\n'"actual:   $3"$'\n'"$(tail -n 4 "$OUT" 2>/dev/null)"; fi; }
+
+# ─────────────────── fixture ───────────────────
+CFG=/etc/ssh/sshd_config
+DROPIN=/etc/ssh/sshd_config.d/00-firewalla-ssh-hardening.conf
+CONFDIR=/home/pi/.firewalla/config
+PMD=$CONFDIR/post_main.d/ssh-hardening.sh
+AK=/home/pi/.ssh/authorized_keys
+PW=$CONFDIR/ssh-hardening.passwords
+CONF=$CONFDIR/ssh-hardening.conf
+KEYS=$(mktemp -d)
+OUT=$KEYS/out
+CALLS=/run/systemctl.calls
+for k in ed1 ed2 ed3; do ssh-keygen -q -t ed25519 -N '' -C "comment-$k" -f "$KEYS/$k"; done
+ssh-keygen -q -t rsa -b 3072 -N '' -C rsa -f "$KEYS/rsa"
+ssh-keygen -q -t rsa -b 3072 -N '' -f "$KEYS/host_rsa"
+ssh-keygen -q -t ed25519 -N '' -f "$KEYS/host_ed"
+trap 'rm -rf "$KEYS"' EXIT
+BASH_BIN=$(command -v bash)
+
+# fresh — new tmpfs mounts and a stock box with one ED25519 key for pi.
+fresh() {
+    local m
+    for m in /usr/local/sbin /etc/ssh /home/pi /root/.ssh /run; do umount "$m" 2>/dev/null; done
+    mount -t tmpfs -o size=1m,mode=755 t /run
+    mount -t tmpfs -o size=1m,mode=700 t /root/.ssh
+    mount -t tmpfs -o size=1m,mode=755 t /home/pi
+    mount -t tmpfs -o size=256k,mode=755 t /etc/ssh
+    mount -t tmpfs -o size=1m,mode=755 t /usr/local/sbin
+    mkdir -p /run/lock /run/sshd /etc/ssh/sshd_config.d "$CONFDIR/post_main.d"
+    install -d -m 700 /home/pi/.ssh
+    cp "$KEYS/host_rsa" /etc/ssh/ssh_host_rsa_key; cp "$KEYS/host_rsa.pub" /etc/ssh/ssh_host_rsa_key.pub
+    cp "$KEYS/host_ed" /etc/ssh/ssh_host_ed25519_key; cp "$KEYS/host_ed.pub" /etc/ssh/ssh_host_ed25519_key.pub
+    printf 'PermitRootLogin no\nX11Forwarding no\nSubsystem sftp internal-sftp\n' >"$CFG"
+    install -m 600 "$KEYS/ed1.pub" "$AK"
+    cat >/usr/local/sbin/systemctl <<EOF
+#!$BASH_BIN
+echo "\$*" >>$CALLS
+case "\$*" in
+  "reload ssh.service")
+    [ ! -e /run/stub.kill-on-reload ] || { rm -f /run/stub.kill-on-reload; kill -9 \$PPID; sleep 1; exit 1; }
+    [ ! -e /run/stub.term-on-reload ] || { rm -f /run/stub.term-on-reload; kill -TERM \$PPID; sleep 0.3; exit 0; }
+    [ ! -e /run/stub.fail-reload ] || exit 1 ;;
+  "is-active --quiet firewalla-ssh-hardening.path") [ ! -e /run/stub.path-dead ] || exit 3 ;;
+  "start firewalla-ssh-hardening.path") rm -f /run/stub.path-dead ;;
+esac
+exit 0
+EOF
+    printf '#!%s\necho "$*" >>/run/syslog\n' "$BASH_BIN" >/usr/local/sbin/logger
+    chmod 755 /usr/local/sbin/{systemctl,logger}
+    install -m 755 "$SCRIPT" "$PMD"
+    : >"$CALLS"; : >/run/syslog; : >"$OUT"
+}
+run()  { "$PMD" "$@" </dev/null >"$OUT" 2>&1; }     # the installed copy
+rc_of(){ run "$@"; echo $?; }
+reloads() { grep -c '^reload ssh.service$' "$CALLS"; }
+eff()  { local e; e=$(sshd -T 2>/dev/null); grep -qix -- "$1" <<<"$e"; }  # effective sshd setting
+has()  { grep -q -- "$1" "$2"; }
+fill() { dd if=/dev/zero of="$1/.filler" bs=4096 >/dev/null 2>&1; }  # leaves no free page
+
+# ─────────────────── tests ───────────────────
+t_baseline() {
+    fresh
+    check_eq "apply succeeds" 0 "$(rc_of apply)"
+    check "drop-in is effective" eff "maxstartups 10:30:60"
+    check_eq "sshd reloaded once" 1 "$(reloads)"
+    check_eq "check passes" 0 "$(rc_of check)"
+    run enforce
+    check_eq "second run changes nothing" 1 "$(reloads)"
+    check "stock settings kept" eff "permitrootlogin no"
+}
+
+t_lost_reload() {
+    fresh
+    : >/run/stub.kill-on-reload
+    run apply
+    check "interrupted run left the drop-in in place" [ -f "$DROPIN" ]
+    : >"$CALLS"
+    run enforce
+    check_eq "next run reloads sshd although the files already match" 1 "$(reloads)"
+    : >"$CALLS"
+    run enforce
+    check_eq "and only once" 0 "$(reloads)"
+    fresh
+    : >/run/stub.kill-on-reload
+    run apply
+    check_not "check does not report PASS while the reload is outstanding" run check
+}
+
+t_signal_rollback() {
+    fresh
+    : >/run/stub.term-on-reload
+    run apply
+    check_not "terminated run rolls the drop-in back" [ -e "$DROPIN" ]
+    check_not "terminated run rolls sshd_config back" has '^Include' "$CFG"
+    fresh
+    : >/run/stub.fail-reload
+    check_eq "failed reload is an error" 1 "$(rc_of apply)"
+    rm -f /run/stub.fail-reload
+    check_eq "and the next run recovers" 0 "$(rc_of apply)"
+}
+
+t_disk_full() {
+    fresh
+    run apply
+    printf 'PermitRootLogin no\nX11Forwarding no\nSubsystem sftp internal-sftp\n' >"$CFG"   # rewritten by firmware
+    cp "$CFG" "$KEYS/cfg"
+    fill /etc/ssh
+    check_not "no space: enforce fails" run enforce
+    check "no space: sshd_config is untouched" cmp -s "$CFG" "$KEYS/cfg"
+    rm -f /etc/ssh/.filler
+    check_eq "recovers once there is space" 0 "$(rc_of enforce)"
+    check "stock settings survive" eff "permitrootlogin no"
+
+    fresh
+    run apply
+    : >"$CFG"
+    check_not "empty sshd_config (writer mid-way) is not adopted" run enforce
+    check_eq "and is left alone" 0 "$(stat -c %s "$CFG")"
+}
+
+t_bad_conf() {
+    fresh
+    printf 'BACKUP_KEEP=banana\nMIN_RSA_BITS=4096\n' >"$CONF"
+    check_eq "bad value: exit 3" 3 "$(rc_of apply)"
+    check "bad value: hardening is applied anyway" eff "maxstartups 10:30:60"
+    check "bad value: watchdog installed" [ -f /run/systemd/system/firewalla-ssh-hardening.path ]
+    check "bad value is named" has BACKUP_KEEP "$OUT"
+    check_eq "check reports it" 3 "$(rc_of check)"
+    check_eq "remove works with a broken conf" 0 "$(rc_of remove)"
+    check_not "and removes the drop-in" [ -e "$DROPIN" ]
+
+    fresh
+    echo 'PREF_KEX="not-a-kex"' >"$CONF"
+    run apply
+    check "unsupported list: built-in list used" has '^KexAlgorithms .*curve25519-sha256' "$DROPIN"
+
+    fresh
+    echo 'MIN_RSA_BITS=08192' >"$CONF"
+    install -m 600 "$KEYS/rsa.pub" "$AK"
+    run apply
+    check "leading zero is rejected, not an arithmetic error" has '^MaxStartups' "$DROPIN"
+    check_not "no arithmetic error" has 'value too great' "$OUT"
+
+    fresh
+    run apply; run passwords off --yes
+    echo 'BACKUP_KEEP=0' >"$CONF"
+    run passwords on
+    check "passwords on works with a broken conf" eff "passwordauthentication yes"
+}
+
+t_key_gate() {
+    fresh
+    run apply; run passwords off --yes
+    check "passwords off is effective" eff "passwordauthentication no"
+    : >"$AK"
+    check_eq "last key gone: exit 4" 4 "$(rc_of enforce)"
+    check "last key gone: password login is back" eff "passwordauthentication yes"
+    check "last key gone: crypto policy stays" eff "maxstartups 10:30:60"
+    check "last key gone: sshd reloaded" [ "$(reloads)" -ge 3 ]
+    install -m 600 "$KEYS/ed1.pub" "$AK"
+    run enforce
+    check "key back: passwords off again" eff "passwordauthentication no"
+
+    # authorized_keys truncated and rewritten by an editor or a sync job
+    : >"$AK"
+    ( sleep 1; cat "$KEYS/ed1.pub" >"$AK" ) &
+    check_eq "file caught mid-rewrite: no false alarm" 0 "$(rc_of enforce)"
+    check "file caught mid-rewrite: passwords stay off" eff "passwordauthentication no"
+    wait
+}
+
+t_unusable_keys() {
+    local k; k=$(cat "$KEYS/ed1.pub")
+    local -A line=(
+        [forced-command]="restrict,command=\"ntp-ctl status\" $k"
+        [expired]="expiry-time=\"20200101\" $k"
+        [certificate-authority]="cert-authority $k"
+    )
+    local n
+    for n in "${!line[@]}"; do
+        fresh; run apply
+        printf '%s\n' "${line[$n]}" >"$AK"
+        check_eq "$n key does not count as a login key" 4 "$(rc_of passwords off --yes)"
+        check "$n key: password login stays on" eff "passwordauthentication yes"
+    done
+    fresh; run apply
+    printf 'from="192.168.1.0/24",expiry-time="20990101" %s\n' "$k" >"$AK"
+    check_eq "from= and a future expiry-time count" 0 "$(rc_of passwords off --yes)"
+    fresh; run apply
+    chmod 666 "$AK"
+    check_eq "world-writable authorized_keys (StrictModes) does not count" 4 "$(rc_of passwords off --yes)"
+
+    fresh
+    echo 'PREF_PUBKEY="rsa-sha2-512"' >"$CONF"
+    echo 'ALLOW_RSA_PUBKEYS=yes' >>"$CONF"
+    run apply
+    check_not "algorithm list that would refuse pi's only key is not written" has '^PubkeyAccepted' "$DROPIN"
+}
+
+t_passwords_state() {
+    fresh; run apply
+    : >/run/stub.fail-reload
+    check_not "passwords off with a failing reload is an error" run passwords off --yes
+    check_not "and the setting is not remembered" [ -e "$PW" ]
+    fresh; run apply; run passwords off --yes
+    : >/run/stub.fail-reload
+    run passwords off --yes; echo '# x' >>"$DROPIN"; run passwords off --yes
+    check "an earlier successful 'off' is kept" [ -e "$PW" ]
+}
+
+t_snapshot() {
+    fresh
+    cat "$KEYS"/ed[123].pub >"$AK"
+    # Interrupted copy: the space runs out half way.
+    head -c 20000 /dev/zero | tr '\0' '#' >"$KEYS/big"; { cat "$KEYS/big"; echo; cat "$KEYS/ed1.pub"; } >"$AK"
+    fill /home/pi
+    run apply
+    rm -f /home/pi/.filler
+    check_not "failed snapshot leaves no truncated pristine copy" [ -e "$AK.orig-ssh-hardening" ]
+    run apply
+    check "next run takes the full copy" cmp -s "$AK" "$AK.orig-ssh-hardening"
+
+    fresh
+    : >"$AK"; run apply                           # first boot, no key yet
+    cat "$KEYS/ed1.pub" >"$AK"; run apply
+    run restore-keys --yes
+    check "restore never swaps working keys for a file without keys" has comment-ed1 "$AK"
+    fresh
+    : >"$AK.orig-ssh-hardening"                   # empty copy taken by an older version
+    run restore-keys --yes
+    check "same for an empty copy from an older version" has comment-ed1 "$AK"
+}
+
+t_backups() {
+    local i
+    fresh
+    for i in 1 2 3 4 5 6 7; do echo "b$i" >"$AK.bak-2099010$i"; touch -d "2099-01-0$i" "$AK.bak-2099010$i"; done
+    sed 's/$/\r/' "$KEYS/ed1.pub" >"$AK"; cp "$AK" "$KEYS/crlf"
+    run fix-crlf                                   # clock is behind every existing backup
+    check_not "CRs stripped" has $'\r' "$AK"
+    local found=no f
+    for f in "$AK".bak-*; do cmp -s "$f" "$KEYS/crlf" && found=yes; done
+    check_eq "the backup just made survives rotation when the clock is behind" yes "$found"
+    check_eq "rotation still caps the count" 7 "$(find /home/pi/.ssh -name 'authorized_keys.bak-*' | wc -l)"
+}
+
+t_watchdog() {
+    fresh; run apply
+    : >/run/stub.path-dead                         # systemd gave up on the path unit (start limit)
+    run enforce
+    check_not "hourly run restarts a dead path unit" [ -e /run/stub.path-dead ]
+
+    fresh
+    : >"$AK"
+    check_eq "boot without a key: exit 4" 4 "$(rc_of apply)"
+    check "boot without a key: watchdog waits for one" [ -f /run/systemd/system/firewalla-ssh-hardening.path ]
+    check_not "boot without a key: sshd untouched" [ -e "$DROPIN" ]
+    cat "$KEYS/ed1.pub" >"$AK"
+    /usr/local/sbin/firewalla-ssh-hardening enforce >"$OUT" 2>&1
+    check "key added later: the watchdog's run hardens" eff "maxstartups 10:30:60"
+
+    fresh; run apply; : >"$CALLS"; run remove
+    check "remove also stops a queued watchdog run" grep -q '^stop .*hardening.service' "$CALLS"
+}
+
+t_privsep_dir() {
+    fresh; rm -rf /run/sshd
+    check_eq "works before ssh.service created /run/sshd" 0 "$(rc_of apply)"
+}
+
+t_installers() {
+    fresh; rm -f "$PMD"
+    local d=/run/clone; mkdir -p $d; cp "$REPO"/{install,uninstall}.sh $d/; cp "$SCRIPT" $d/ssh-hardening.sh; chmod 755 $d/*.sh
+    chmod 644 $d/ssh-hardening.sh
+    bash $d/install.sh </dev/null >"$OUT" 2>&1
+    check_eq "install.sh succeeds from a download without the x bit" 0 $?
+    check "hook is executable" [ -x "$PMD" ]
+    check_eq "no temp files in post_main.d" ssh-hardening.sh "$(ls -A "$CONFDIR/post_main.d")"
+
+    # A copy cut short must not replace the hook that works.
+    cp "$PMD" "$KEYS/good"
+    { cat "$SCRIPT"; head -c 200000 /dev/zero | tr '\0' '#'; } >$d/ssh-hardening.sh
+    fill /home/pi
+    bash $d/install.sh </dev/null >"$OUT" 2>&1
+    rm -f /home/pi/.filler
+    check "interrupted update keeps the previous hook" cmp -s "$PMD" "$KEYS/good"
+
+    cat "$KEYS/ed2.pub" >>"$AK"
+    bash $d/uninstall.sh </dev/null >"$OUT" 2>&1   # no terminal, no --yes: stops at the key question
+    check_not "uninstall cut short: nothing left for the next boot to run" [ -e "$PMD" ]
+    bash $d/uninstall.sh --yes </dev/null >"$OUT" 2>&1
+    check_eq "uninstall can be repeated and finishes" 0 $?
+    check_not "original keys restored" has comment-ed2 "$AK"
+    check_eq "post_main.d is empty" "" "$(ls -A "$CONFDIR/post_main.d")"
+}
+
+for t in ${TESTS:-t_baseline t_lost_reload t_signal_rollback t_disk_full t_bad_conf t_key_gate t_unusable_keys \
+         t_passwords_state t_snapshot t_backups t_watchdog t_privsep_dir t_installers}; do
+    echo "${t#t_}"
+    "$t"
+done
+echo
+echo "$(ssh -V 2>&1 | cut -d, -f1): $PASS passed, $FAIL failed"
+(( FAIL == 0 ))

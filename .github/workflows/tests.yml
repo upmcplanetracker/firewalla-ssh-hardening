@@ -1,0 +1,35 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Containers rather than runner images: 22.04 is what Firewalla runs (OpenSSH 8.9), and it
+  # stays available after GitHub retires the runner of that age.
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ["22.04", "24.04", "26.04"]
+    container:
+      image: ubuntu:${{ matrix.ubuntu }}
+      options: --privileged   # the tests mount tmpfs in a private mount namespace
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install OpenSSH
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends openssh-server openssh-client
+      - name: Run tests
+        run: tests/run-tests.sh

@@ -7,8 +7,9 @@
 #
 # Survives git pull, ./install.sh, reboots and firmware updates.
 # Format: KEY=value, one per line; '#' starts a comment. The file is PARSED,
-# never executed. Unknown keys are ignored with a warning; invalid values stop
-# the script (exit 3) without changing anything. Delete a line to get the default.
+# never executed. Unknown keys are ignored with a warning; an invalid
+# value is refused with an error (exit 3) and that key's default is used. Delete
+# a line to get the default.
 #
 # OpenSSH version: handled automatically. Works on any Firewalla OpenSSH (8.9p1
 # on current firmware). Algorithms are filtered with `ssh -Q` and each optional
@@ -24,7 +25,7 @@
 #   no    ED25519-only. Ignored unless pi has an ED25519 key (lockout guard).
 #ALLOW_RSA_PUBKEYS=auto
 
-# Minimum RSA key size: RequiredRSASize (OpenSSH 9.1+) and preflight's WEAK flag. >= 2048.
+# Minimum RSA key size: RequiredRSASize (OpenSSH 9.1+) and preflight's WEAK flag. 2048-16384.
 #MIN_RSA_BITS=3072
 
 # authorized_keys.bak-* backups kept by fix-crlf / restore-keys. >= 1.

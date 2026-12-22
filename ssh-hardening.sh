@@ -12,7 +12,8 @@
 #   apply      (default) enforce + install watchdog units     <- post_main.d
 #   enforce    fix drift, validate, reload, verify            <- watchdog
 #   check      read-only; exit 0 iff effective config matches policy
-#   preflight  read-only; exit 0 iff pi has >=1 key the policy accepts
+#   preflight  read-only; exit 0 iff pi has >=1 key the policy accepts and that can
+#              open a normal login (not forced-command, expired or cert-authority)
 #   fix-crlf   strip Windows CR line endings from authorized_keys (backup first,
 #              newest BACKUP_KEEP backups kept)
 #   restore-keys  put back authorized_keys.orig-ssh-hardening (pristine copy taken on
@@ -23,7 +24,8 @@
 #              to 'on' if pi's last usable key disappears.
 #
 # Exit: 0 ok | 1 sshd -t failed (rolled back) | 2 effective config != policy
-#       3 usage/env | 4 key gate: no policy-compatible key for pi | 5 aborted by user
+#       3 usage/env, or a bad ssh-hardening.conf value (hardening applied with that key's default)
+#       4 key gate: no policy-compatible key for pi | 5 aborted by user
 #       6 check: policy OK but watchdog not running / outdated (fix: apply)
 
 set -Eeuo pipefail
@@ -39,6 +41,8 @@ readonly BIN=/usr/local/sbin/$NAME              # root-owned copy executed by th
 readonly PMD=/home/pi/.firewalla/config/post_main.d/ssh-hardening.sh   # persistent copy run at boot
 readonly UNIT_DIR=/run/systemd/system
 readonly LOCK=/run/lock/$NAME.lock
+readonly RELOAD_PENDING=/run/$NAME.reload-pending   # config written but sshd not reloaded on it yet
+readonly PRIVSEP_DIR=/run/sshd             # sshd -t/-T fail without it (absent while ssh is socket-activated)
 readonly INCLUDE_MARKER=/run/$NAME.include-added   # set only if the Include line was absent
 readonly ORIG_SUFFIX=.orig-ssh-hardening              # pristine snapshot; never rotated/overwritten
 readonly AUTH_KEY_FILES=(/home/pi/.ssh/authorized_keys /root/.ssh/authorized_keys)
@@ -92,12 +96,20 @@ BACKUP_KEEP=7          # authorized_keys.bak-* backups kept by fix-crlf / restor
 
 WORK=""        # temp dir holding backups for rollback
 ARMED=0        # 1 while live files are being modified
+PW_UNDO=0      # 1 while a new 'passwords off' is not in effect yet
+CONF_BAD=0     # number of $CONF_FILE values that were refused
+TMP_FILES=()   # temp files next to their targets; removed on exit
+
+# conf_bad MSG... — a value in $CONF_FILE is refused; its default stays in effect. Stopping here
+# instead would leave the box unhardened after a reboot, and block 'passwords on' and 'remove'.
+conf_bad() { CONF_BAD=$((CONF_BAD + 1)); log err "$CONF_FILE: $*; using the default"; }
 
 # load_conf — apply KEY=value overrides from $CONF_FILE (whitelisted keys only; never executed).
 load_conf() {
     CONF_LOADED=0
     [[ -f $CONF_FILE ]] || return 0
-    local line key val n=0
+    local line key val query n=0
+    local -a list
     while IFS= read -r line || [[ -n $line ]]; do
         line=${line%$'\r'}
         [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
@@ -109,17 +121,26 @@ load_conf() {
         [[ $val =~ ^\"(.*)\"$ || $val =~ ^\'(.*)\'$ ]] && val=${BASH_REMATCH[1]}
         case $key in
             PREF_KEX|PREF_CIPHERS|PREF_MACS|PREF_HOSTKEY|PREF_PUBKEY)
-                [[ $val =~ ^[a-z0-9@._,[:space:]-]+$ ]] || die 3 "$CONF_FILE: bad algorithm list for $key"
+                [[ $val =~ ^[a-z0-9@._,[:space:]-]+$ ]] || { conf_bad "bad algorithm list for $key"; continue; }
+                case $key in
+                    PREF_KEX) query="kex" ;; PREF_CIPHERS) query="cipher" ;; PREF_MACS) query="mac" ;; *) query="key-sig" ;;
+                esac
+                read -r -a list <<<"${val//,/ }"
+                supported "$query" "${list[@]}" >/dev/null \
+                    || { conf_bad "$key lists nothing this OpenSSH supports"; continue; }
                 # shellcheck disable=SC2229  # intentional: read into the array named by $key
                 read -r -a "$key" <<<"${val//,/ }" ;;
             ALLOW_RSA_PUBKEYS)
-                [[ $val =~ ^(auto|yes|no)$ ]] || die 3 "$CONF_FILE: ALLOW_RSA_PUBKEYS must be auto|yes|no"
+                [[ $val =~ ^(auto|yes|no)$ ]] || { conf_bad "ALLOW_RSA_PUBKEYS must be auto|yes|no"; continue; }
                 ALLOW_RSA_PUBKEYS=$val ;;
             MIN_RSA_BITS)
-                if ! [[ $val =~ ^[0-9]+$ ]] || (( val < 2048 )); then die 3 "$CONF_FILE: MIN_RSA_BITS must be >= 2048"; fi
+                # No leading zero (bash would read it as octal); 16384 is OpenSSH's own maximum.
+                if ! [[ $val =~ ^[1-9][0-9]{3,4}$ ]] || (( val < 2048 || val > 16384 )); then
+                    conf_bad "MIN_RSA_BITS must be 2048 to 16384"; continue
+                fi
                 MIN_RSA_BITS=$val ;;
             BACKUP_KEEP)
-                [[ $val =~ ^[1-9][0-9]*$ ]] || die 3 "$CONF_FILE: BACKUP_KEEP must be >= 1"
+                [[ $val =~ ^[1-9][0-9]{0,3}$ ]] || { conf_bad "BACKUP_KEEP must be 1 to 9999"; continue; }
                 BACKUP_KEEP=$val ;;
             *) log warning "$CONF_FILE: unknown setting $key ignored"; continue ;;
         esac
@@ -129,10 +150,14 @@ load_conf() {
 }
 
 # log LEVEL MSG... — syslog (sudo journalctl -t firewalla-ssh-hardening) + stderr when interactive.
+# Errors go to stderr without a terminal too (`ssh pi@fw ssh-hardening.sh ...`), except under
+# systemd, where they are in the journal already.
 log() {
     local lvl=$1; shift
     logger -t "$NAME" -p "auth.$lvl" -- "$*" || true
-    [[ -t 2 ]] && printf '[%s] %s\n' "$lvl" "$*" >&2
+    if [[ -t 2 ]] || { [[ $lvl == err || $lvl == crit ]] && [[ -z ${INVOCATION_ID:-} ]]; }; then
+        printf '[%s] %s\n' "$lvl" "$*" >&2 || true
+    fi
     return 0
 }
 
@@ -150,6 +175,21 @@ supported() {
 
 # probe KEY=VALUE — true if this sshd accepts the directive on top of the current config.
 probe() { sshd -t -o "$1" >/dev/null 2>&1; }
+
+# make_work — create the private work directory (once).
+make_work() { [[ -n $WORK ]] || WORK=$(mktemp -d); }
+
+# replace_file SRC DST — atomically make DST a copy of SRC (SRC's mode, owner and time). Checks
+# every step itself, so it is safe in an `if`/`||`, where set -e is off. On failure (disk full,
+# say) returns 1 with DST untouched: never a truncated sshd_config or authorized_keys.
+replace_file() {
+    local tmp
+    tmp=$(mktemp "$2.XXXXXX") || return 1
+    TMP_FILES+=("$tmp")
+    if cp -p -- "$1" "$tmp" && cmp -s -- "$1" "$tmp" && sync -- "$tmp" && mv -f -- "$tmp" "$2"; then return 0; fi
+    rm -f -- "$tmp"
+    return 1
+}
 
 # key_inventory — "TYPE BITS SOURCE FINGERPRINT COMMENT..." per authorized key and the RSA host key.
 key_inventory() {
@@ -174,6 +214,19 @@ assess_keys() {
     done < <(key_inventory)
 }
 
+# pubkey_list_ok LIST — true if the comma-joined PubkeyAcceptedAlgorithms LIST accepts one of pi's login keys.
+pubkey_list_ok() {
+    local t b
+    while read -r t b _; do
+        case $t in
+            ED25519)    [[ ,$1, == *,ssh-ed25519,* ]] && return 0 ;;
+            ED25519-SK) [[ ,$1, == *,sk-ssh-ed25519@openssh.com,* ]] && return 0 ;;
+            RSA)        (( b >= MIN_RSA_BITS )) && [[ ,$1, == *,rsa-sha2-* ]] && return 0 ;;
+        esac
+    done < <(pi_login_keys)
+    return 1
+}
+
 # build_dropin — emit the drop-in for this host's OpenSSH and key inventory on stdout.
 build_dropin() {
     local kex ciphers macs hka pka
@@ -196,7 +249,11 @@ build_dropin() {
     for a in "${PREF_PUBKEY[@]}"; do
         (( allow_rsa )) || [[ $a != rsa-* ]] && pk+=("$a")
     done
-    pka=$(supported key-sig "${pk[@]}")                || die 3 "no policy pubkey alg supported"
+    pka=$(supported key-sig ${pk[@]+"${pk[@]}"}) || pka=""
+    if [[ -z $pka ]] || ! pubkey_list_ok "$pka"; then
+        log warning "PubkeyAcceptedAlgorithms '${pka}' would refuse every key pi can log in with: skipping it to avoid lockout"
+        PUBKEY_SAFE=0
+    fi
 
     printf '# Managed by %s; regenerated on boot and on drift. Do not edit.\n' "$NAME"
     printf 'KexAlgorithms %s\n' "$kex"
@@ -222,26 +279,49 @@ build_dropin() {
 }
 
 # ensure_include — put the Include as line 1 of sshd_config (first match wins). True if changed.
+# Called as `ensure_include && ...`, where set -e is off: every step is checked here.
 ensure_include() {
+    # Empty means a writer is between truncating and writing it; don't make that permanent.
+    [[ -s $SSHD_CONFIG ]] || die 1 "$SSHD_CONFIG is empty or missing; not touching it"
     [[ $(head -n1 "$SSHD_CONFIG") == "$INCLUDE_LINE" ]] && return 1
+    local new=$WORK/sshd_config.new
+    cp -p -- "$SSHD_CONFIG" "$new" || die 1 "cannot copy $SSHD_CONFIG"
+    # grep exits 1 when nothing is left to print, 2 on a read or write error.
+    { printf '%s\n' "$INCLUDE_LINE" && { grep -vxF -- "$INCLUDE_LINE" "$SSHD_CONFIG" || [[ $? -eq 1 ]]; }; } >"$new" \
+        || die 1 "cannot write $new"
     grep -qxF -- "$INCLUDE_LINE" "$SSHD_CONFIG" || : >"$INCLUDE_MARKER"
-    local tmp; tmp=$(mktemp "$SSHD_CONFIG.XXXXXX")
-    { printf '%s\n' "$INCLUDE_LINE"; grep -vxF -- "$INCLUDE_LINE" "$SSHD_CONFIG" || true; } >"$tmp"
-    chown --reference="$SSHD_CONFIG" "$tmp"; chmod --reference="$SSHD_CONFIG" "$tmp"
-    mv -f "$tmp" "$SSHD_CONFIG"
+    : >"$RELOAD_PENDING" || die 1 "cannot write $RELOAD_PENDING"
+    replace_file "$new" "$SSHD_CONFIG" || die 1 "cannot replace $SSHD_CONFIG (disk full?); it was left unchanged"
 }
 
 # rollback — restore sshd_config and the drop-in from $WORK backups.
 rollback() {
-    [[ -n $WORK && -f $WORK/sshd_config ]] || return 0
-    cp -p "$WORK/sshd_config" "$SSHD_CONFIG"
-    if [[ -f $WORK/dropin ]]; then cp -p "$WORK/dropin" "$DROPIN"; else rm -f "$DROPIN"; fi
     ARMED=0
-    log err "rolled back sshd config"
+    [[ -n $WORK && -f $WORK/sshd_config ]] || return 0
+    local bad=0
+    cmp -s -- "$WORK/sshd_config" "$SSHD_CONFIG" || replace_file "$WORK/sshd_config" "$SSHD_CONFIG" || bad=1
+    if [[ ! -f $WORK/dropin ]]; then rm -f "$DROPIN" || bad=1
+    elif ! cmp -s -- "$WORK/dropin" "$DROPIN"; then replace_file "$WORK/dropin" "$DROPIN" || bad=1; fi
+    if (( bad )); then log crit "could not roll back sshd config; check $SSHD_CONFIG and $DROPIN before closing this session"
+    else log err "rolled back sshd config"; fi
 }
 
 on_err() { local rc=$? line=$1; (( ARMED )) && rollback; log err "failed at line $line (rc=$rc)"; exit 1; }
-cleanup() { rm -f "$DROPIN.tmp"; [[ -n $WORK ]] && rm -rf "$WORK"; return 0; }
+
+# cleanup — EXIT trap; also runs when a signal ends the script (see main), which would otherwise
+# leave a half-applied, possibly invalid config for the next sshd start.
+cleanup() {
+    local rc=$?
+    trap - ERR
+    (( ARMED )) && rollback
+    if (( rc != 0 && PW_UNDO )); then
+        rm -f "$PW_STATE"
+        log err "'passwords off' did not complete, so it was not saved"
+    fi
+    (( ${#TMP_FILES[@]} )) && rm -f -- "${TMP_FILES[@]}"
+    [[ -n $WORK ]] && rm -rf -- "$WORK"
+    return 0
+}
 
 reload_sshd() {
     if systemctl is-active --quiet ssh.service; then
@@ -257,6 +337,8 @@ reload_sshd() {
 verify() {
     local eff key val got bad=0
     [[ -f $DROPIN ]] || { log err "drop-in missing: $DROPIN"; return 1; }
+    # sshd -T reads the files, not the running daemon.
+    [[ ! -e $RELOAD_PENDING ]] || { log err "config was written but sshd has not been reloaded on it (fix: enforce)"; bad=1; }
     [[ $(head -n1 "$SSHD_CONFIG") == "$INCLUDE_LINE" ]] || { log err "Include not at top of $SSHD_CONFIG"; bad=1; }
     eff=$(sshd -T 2>/dev/null) || { log err "sshd -T failed"; return 1; }
     while read -r key val; do
@@ -274,25 +356,35 @@ verify() {
 enforce() {
     local changed=0 out
     install -d -o root -g root -m 0755 "$DROPIN_DIR"
-    WORK=$(mktemp -d)
+    make_work
     cp -p "$SSHD_CONFIG" "$WORK/sshd_config"
     [[ -f $DROPIN ]] && cp -p "$DROPIN" "$WORK/dropin"
     build_dropin >"$WORK/new.conf"
+    chown root:root "$WORK/new.conf"; chmod 0644 "$WORK/new.conf"
+
+    # Files of an earlier run that died before its reload look unchanged now.
+    if [[ -e $RELOAD_PENDING ]]; then
+        log notice "an earlier run did not get to reload sshd; reloading now"
+        changed=1
+    fi
+    if ! cmp -s "$WORK/new.conf" "$DROPIN"; then
+        # First check the combination away from the live files (first match wins, as with the Include).
+        cat "$WORK/new.conf" "$SSHD_CONFIG" >"$WORK/candidate"
+        out=$(sshd -t -f "$WORK/candidate" 2>&1) || die 1 "sshd -t rejected config, nothing changed: $out"
+    fi
 
     ARMED=1
     if ! cmp -s "$WORK/new.conf" "$DROPIN"; then
-        install -o root -g root -m 0644 "$WORK/new.conf" "$DROPIN.tmp"
-        mv -f "$DROPIN.tmp" "$DROPIN"
+        : >"$RELOAD_PENDING"
+        replace_file "$WORK/new.conf" "$DROPIN" || die 1 "cannot write $DROPIN (disk full?)"
         changed=1
     fi
     ensure_include && changed=1
 
     if (( changed )); then
-        if ! out=$(sshd -t 2>&1); then
-            rollback
-            die 1 "sshd -t rejected config: $out"
-        fi
+        out=$(sshd -t 2>&1) || die 1 "sshd -t rejected config: $out"   # cleanup rolls back
         reload_sshd
+        rm -f "$RELOAD_PENDING"
         log notice "hardening applied"
     fi
     ARMED=0
@@ -354,19 +446,35 @@ EOF
     log info "watchdog units active"
 }
 
+# revive_watchdog — restart a watchdog unit systemd gave up on. More than StartLimitBurst changes
+# in a minute put the .path (or .timer) unit in "failed", where it stays until someone starts it.
+revive_watchdog() {
+    local u
+    for u in path timer; do
+        [[ -f $UNIT_DIR/$NAME.$u ]] || continue
+        systemctl is-active --quiet "$NAME.$u" && continue
+        systemctl reset-failed "$NAME.$u" "$NAME.service" 2>/dev/null || true
+        if systemctl start "$NAME.$u"; then log notice "restarted $NAME.$u"
+        else log warning "could not restart $NAME.$u"; fi
+    done
+}
+
 remove() {
-    systemctl stop "$NAME.path" "$NAME.timer" 2>/dev/null || true
+    make_work
+    # The service too: a run waiting for our lock would put everything back afterwards.
+    systemctl stop "$NAME.path" "$NAME.timer" "$NAME.service" 2>/dev/null || true
     rm -f "$UNIT_DIR/$NAME".{service,path,timer} "$BIN"
     systemctl daemon-reload || log warning "daemon-reload failed; continuing removal"
     rm -f "$DROPIN"
     if [[ -f $INCLUDE_MARKER ]] && [[ $(head -n1 "$SSHD_CONFIG") == "$INCLUDE_LINE" ]]; then
-        local tmp; tmp=$(mktemp "$SSHD_CONFIG.XXXXXX")
-        tail -n +2 "$SSHD_CONFIG" >"$tmp"
-        chown --reference="$SSHD_CONFIG" "$tmp"; chmod --reference="$SSHD_CONFIG" "$tmp"
-        mv -f "$tmp" "$SSHD_CONFIG"
+        cp -p "$SSHD_CONFIG" "$WORK/sshd_config.new"
+        tail -n +2 "$SSHD_CONFIG" >"$WORK/sshd_config.new"
+        replace_file "$WORK/sshd_config.new" "$SSHD_CONFIG" || die 1 "cannot replace $SSHD_CONFIG; run remove again"
     fi
     rm -f "$INCLUDE_MARKER"
-    if sshd -t; then reload_sshd; fi
+    sshd -t || die 1 "sshd -t rejects the remaining config: sshd keeps running with the hardened one. Fix it, then run remove again"
+    reload_sshd
+    rm -f "$RELOAD_PENDING"
     log notice "removed for this boot; delete post_main.d/ssh-hardening.sh to make it permanent"
 }
 
@@ -396,25 +504,70 @@ check() {
     fi
 }
 
-# has_pi_key — true if pi's authorized_keys holds >=1 key the policy accepts.
+# pi_login_lines — pi's authorized_keys entries that can open a normal login now, options removed.
+# Left out: forced-command keys (command=, e.g. one that only runs `ntp-ctl status`), cert-authority
+# lines and entries past their expiry-time. sshd accepts or skips those, but none gets pi a shell.
+pi_login_lines() {
+    local line opts exp now
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
+        [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
+        opts=""
+        if ! [[ $line =~ ^[[:space:]]*(ssh-|ecdsa-|sk-) ]]; then
+            [[ $line =~ ^(.*[[:space:]])((ssh-|ecdsa-|sk-)[^[:space:]]+[[:space:]]+AAAA.*)$ ]] || continue
+            opts=${BASH_REMATCH[1],,} line=${BASH_REMATCH[2]}
+        fi
+        [[ $opts =~ (^|,)[[:space:]]*(command=|cert-authority) ]] && continue
+        if [[ $opts =~ expiry-time=\"([0-9]{8,14})(z?)\" ]]; then
+            exp=${BASH_REMATCH[1]}000000
+            if [[ ${BASH_REMATCH[2]} == z ]]; then now=$(date -u +%Y%m%d%H%M%S); else now=$(date +%Y%m%d%H%M%S); fi
+            [[ ${exp:0:14} > $now ]] || continue      # same width, so text order is time order
+        fi
+        printf '%s\n' "$line"
+    done <"${AUTH_KEY_FILES[0]}"
+}
+
+# strict_modes_ok — false if sshd (StrictModes) ignores pi's authorized_keys: it, ~/.ssh or ~ is
+# writable by others, or owned by someone else.
+strict_modes_ok() {
+    local f=${AUTH_KEY_FILES[0]} eff p mode uid pi_uid
+    eff=$(sshd -T 2>/dev/null) || eff=""
+    grep -qix 'strictmodes no' <<<"$eff" && return 0
+    pi_uid=$(id -u pi 2>/dev/null) || pi_uid=""
+    for p in "$f" "${f%/*}" "${f%/.ssh/*}"; do
+        read -r mode uid < <(stat -Lc '%a %u' -- "$p") || return 1
+        if (( 8#$mode & 8#022 )) || [[ -n $pi_uid && $uid != 0 && $uid != "$pi_uid" ]]; then
+            log warning "sshd ignores $f: $p has mode $mode, owner uid $uid (fix: chmod go-w, chown pi)"
+            return 1
+        fi
+    done
+}
+
+# pi_login_keys — "TYPE BITS" per entry of pi_login_lines.
+pi_login_keys() {
+    [[ -s ${AUTH_KEY_FILES[0]} ]] || return 0
+    local lines; lines=$(pi_login_lines) || return 0
+    [[ -n $lines ]] || return 0
+    ssh-keygen -lf - <<<"$lines" 2>/dev/null | awk '{t=$NF; gsub(/[()]/,"",t); print t, $1}' || true
+}
+
+# has_pi_key — true if pi can log in with >=1 key the policy accepts.
 has_pi_key() {
-    local t b src f=${AUTH_KEY_FILES[0]}
-    [[ -s $f ]] || return 1
-    while read -r t b src _; do
-        [[ $src == "$f" ]] || continue
+    local t b found=1
+    while read -r t b _; do
         case $t in
-            ED25519|ED25519-SK) return 0 ;;
-            RSA) (( b >= MIN_RSA_BITS )) && return 0 ;;
+            ED25519|ED25519-SK) found=0 ;;
+            RSA) (( b >= MIN_RSA_BITS )) && found=0 ;;
         esac
-    done < <(key_inventory)
-    return 1
+    done < <(pi_login_keys)
+    (( found == 0 )) && strict_modes_ok
 }
 
 # key_howto — instructions printed whenever the key gate stops the script.
 key_howto() {
     cat >&2 <<EOF
-STOPPED: pi has no ED25519 or RSA>=$MIN_RSA_BITS key in ${AUTH_KEY_FILES[0]}.
-Nothing was changed. Set up key login first, from your computer (not the Firewalla):
+STOPPED: pi has no usable ED25519 or RSA>=$MIN_RSA_BITS login key in ${AUTH_KEY_FILES[0]}
+(forced-command, expired and cert-authority entries don't count). Nothing was hardened. Set up key login first, from your computer (not the Firewalla):
   ssh-keygen -t ed25519
   ssh-copy-id pi@<firewalla-ip>
   ssh pi@<firewalla-ip>      # must log in without the SSH password
@@ -422,14 +575,30 @@ Then re-run: $0
 EOF
 }
 
+# passwords_back_on — safety valve: take only the password lines out of the live drop-in and
+# reload. The crypto policy stays; the whole drop-in goes only if that is not possible.
+passwords_back_on() {
+    make_work
+    : >"$RELOAD_PENDING" || true
+    if ! { cp -p -- "$DROPIN" "$WORK/pw-on" \
+           && { grep -vE '^(PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication) ' \
+                    "$DROPIN" || [[ $? -eq 1 ]]; } >"$WORK/pw-on" \
+           && replace_file "$WORK/pw-on" "$DROPIN" && sshd -t; }; then
+        rm -f "$DROPIN"
+    fi
+    if sshd -t; then reload_sshd && rm -f "$RELOAD_PENDING"; fi
+    log crit "pi has no usable key while passwords were off: password login restored"
+}
+
 # require_pi_key — gate for apply/enforce: refuse to harden until key login exists.
 require_pi_key() {
     has_pi_key && return 0
-    if [[ -f $DROPIN ]] && grep -qx 'PasswordAuthentication no' "$DROPIN"; then
-        # Safety valve: never leave password login off with no usable key.
-        rm -f "$DROPIN"
-        if sshd -t; then reload_sshd; fi
-        log crit "pi has no usable key while passwords were off: drop-in removed, password login restored"
+    if [[ -f $DROPIN ]]; then
+        # Already hardened: authorized_keys may be caught between truncate and write. Look again.
+        local _
+        for _ in 1 2 3; do sleep 1; has_pi_key && return 0; done
+        # Never leave password login off with no usable key.
+        if grep -qx 'PasswordAuthentication no' "$DROPIN"; then passwords_back_on; fi
     fi
     log err "no policy-compatible key for pi; hardening not applied"
     key_howto
@@ -437,7 +606,7 @@ require_pi_key() {
 }
 
 # passwords_disabled — true if the user opted out of password login (state survives reboot).
-passwords_disabled() { [[ -f $PW_STATE ]] && [[ $(<"$PW_STATE") == off ]]; }
+passwords_disabled() { [[ -f $PW_STATE ]] && [[ $(tr -d '[:space:]' <"$PW_STATE") == off ]]; }
 
 # passwords_cmd on|off|status [--yes] — toggle password SSH login, with lockout warning on 'off'.
 passwords_cmd() {
@@ -471,11 +640,16 @@ WARN
                 read -r -p "Type 'disable' to continue: " reply
                 [[ $reply == disable ]] || { echo "Aborted; nothing changed."; exit 5; }
             fi
-            printf 'off\n' >"$PW_STATE.tmp"
-            chown pi:pi "$PW_STATE.tmp" 2>/dev/null || true
-            mv -f "$PW_STATE.tmp" "$PW_STATE"
-            log warning "password SSH login disabled by user"
+            # Not remembered if enforce fails: the watchdog would switch passwords off later,
+            # after the user was told it did not work.
+            passwords_disabled || PW_UNDO=1
+            make_work
+            printf 'off\n' >"$WORK/pw-state"
+            chmod 0644 "$WORK/pw-state"; chown pi:pi "$WORK/pw-state" 2>/dev/null || true
+            replace_file "$WORK/pw-state" "$PW_STATE" || die 1 "cannot write $PW_STATE"
             enforce
+            PW_UNDO=0
+            log warning "password SSH login disabled by user"
             echo "Password login OFF. Test a new key login now."
             ;;
         *) usage >&2; exit 3 ;;
@@ -507,34 +681,47 @@ EOF
 # crlf_count FILE — number of lines ending in CR (Windows line endings).
 crlf_count() { grep -c $'\r$' -- "$1" 2>/dev/null || true; }
 
-# prune_backups FILE — keep only the newest BACKUP_KEEP FILE.bak-* copies.
+# prune_backups FILE NEW — keep only the newest BACKUP_KEEP FILE.bak-* copies. NEW, the one just
+# made, always stays: with the clock behind (early boot) its time can be the oldest.
 prune_backups() {
-    local f=$1 old
-    mapfile -t old < <(find "$(dirname -- "$f")" -maxdepth 1 -type f -name "$(basename -- "$f").bak-*" -printf '%T@\t%p\n' \
-        | sort -rn | tail -n +$((BACKUP_KEEP + 1)) | cut -f2-)
+    local f=$1 new=$2 old
+    mapfile -t old < <(find "$(dirname -- "$f")" -maxdepth 1 -type f -name "$(basename -- "$f").bak-*" \
+            ! -name "$(basename -- "$new")" -printf '%T@\t%p\n' \
+        | sort -rn | tail -n +"$BACKUP_KEEP" | cut -f2-)
     (( ${#old[@]} )) || return 0
     rm -f -- "${old[@]}"
     log info "pruned ${#old[@]} old backup(s) of $f (keeping $BACKUP_KEEP)"
 }
 
 # backup_file FILE — timestamped copy (owner/mode kept), then rotate. Prints the backup path.
+# Returns 1, leaving no partial copy, if the backup is not a complete copy.
 backup_file() {
     local f=$1 bak
     bak="$f.bak-$(date +%Y%m%d-%H%M%S-%N)"   # ns suffix: no same-second collisions
-    cp --preserve=mode,ownership -- "$f" "$bak"   # not timestamps: rotation sorts by mtime
-    prune_backups "$f"
+    # not timestamps: rotation sorts by mtime
+    if ! { cp --preserve=mode,ownership -- "$f" "$bak" && cmp -s -- "$f" "$bak" && sync -- "$bak"; }; then
+        rm -f -- "$bak"
+        log err "cannot back up $f (disk full?)"
+        return 1
+    fi
+    prune_backups "$f" "$bak"
     printf '%s' "$bak"
 }
 
-# snapshot_originals — one-time pristine copy of each existing authorized_keys (never overwritten).
+# has_key_lines FILE — true if FILE holds anything that looks like a public key.
+has_key_lines() { grep -qE '(ssh-|ecdsa-|sk-)[^[:space:]]+[[:space:]]+AAAA' -- "$1" 2>/dev/null; }
+
+# snapshot_originals — one-time pristine copy of each existing authorized_keys (never overwritten,
+# so it must be complete: a temp file is renamed into place). A file without keys is not worth one.
 snapshot_originals() {
     local f
     for f in "${AUTH_KEY_FILES[@]}"; do
         [[ -f $f && ! -e $f$ORIG_SUFFIX ]] || continue
-        if cp -p -- "$f" "$f$ORIG_SUFFIX" 2>/dev/null; then
+        has_key_lines "$f" || continue
+        if replace_file "$f" "$f$ORIG_SUFFIX" 2>/dev/null; then
             log info "saved pristine copy $f$ORIG_SUFFIX"
         else
-            log warning "could not save pristine copy $f$ORIG_SUFFIX (read-only?); will retry next run"
+            log warning "could not save pristine copy $f$ORIG_SUFFIX (read-only or full?); will retry next run"
         fi
     done
 }
@@ -550,6 +737,10 @@ restore_keys() {
             echo "SAME   $f matches its original; nothing to restore"
             rm -f -- "$o"; continue
         fi
+        if ! has_key_lines "$o" && has_key_lines "$f"; then
+            echo "KEPT   $f: the original held no keys, and restoring it would remove yours"
+            rm -f -- "$o"; continue
+        fi
         added=$(sort -u -- "$f" 2>/dev/null | comm -13 <(sort -u -- "$o") - | grep -c . || true)
         removed=$(sort -u -- "$f" 2>/dev/null | comm -23 <(sort -u -- "$o") - | grep -c . || true)
         echo "RESTORE $f <- $o"
@@ -559,9 +750,11 @@ restore_keys() {
             read -r -p "        Restore $f? [y/N] " reply
             [[ $reply == [yY] ]] || { echo "        skipped"; continue; }
         fi
-        [[ -f $f ]] && bak=$(backup_file "$f") && echo "        current file saved as $bak"
-        cp -p -- "$o" "$f.restore.tmp"
-        mv -f -- "$f.restore.tmp" "$f"
+        if [[ -f $f ]]; then
+            bak=$(backup_file "$f") || die 1 "$f was not changed"
+            echo "        current file saved as $bak"
+        fi
+        replace_file "$o" "$f" || die 1 "cannot write $f; it was not changed"
         rm -f -- "$o"
         log notice "restored $f from $o"
         echo "        restored"
@@ -571,16 +764,18 @@ restore_keys() {
 
 # fix_crlf — strip CR line endings from authorized_keys files, backing each up first.
 fix_crlf() {
-    local f n tmp bak
+    local f n bak
+    make_work
     for f in "${AUTH_KEY_FILES[@]}"; do
         [[ -f $f ]] || continue
         n=$(crlf_count "$f")
         if (( n == 0 )); then echo "OK     $f: no CRLF lines"; continue; fi
-        bak=$(backup_file "$f")
-        tmp=$(mktemp "$f.XXXXXX")
-        sed 's/\r$//' -- "$f" >"$tmp"
-        chown --reference="$f" "$tmp"; chmod --reference="$f" "$tmp"
-        mv -f -- "$tmp" "$f"
+        bak=$(backup_file "$f") || die 1 "$f was not changed"
+        cp -p -- "$bak" "$WORK/keys"
+        sed 's/\r$//' -- "$bak" >"$WORK/keys"
+        # A key added since the backup (ssh-copy-id) would be lost.
+        cmp -s -- "$bak" "$f" || die 1 "$f changed while it was being fixed; not touched. Run fix-crlf again"
+        replace_file "$WORK/keys" "$f" || die 1 "cannot write $f; it was not changed"
         echo "FIXED  $f: $n CRLF line(s) stripped; backup $bak (keeping newest $BACKUP_KEEP)"
         log notice "stripped CRLF from $n line(s) in $f; backup $bak"
     done
@@ -623,19 +818,24 @@ main() {
     local mode=${1:-apply}
     [[ $mode == -h || $mode == --help ]] && { usage; exit 0; }
     [[ $mode =~ ^(apply|enforce|check|preflight|fix-crlf|restore-keys|remove|passwords)$ ]] || { usage >&2; exit 3; }
-    (( EUID == 0 )) || exec sudo -n -- "$(readlink -f "$0")" "$mode" "${@:2}"
+    (( EUID == 0 )) || exec sudo -n -- /bin/bash "$(readlink -f "$0")" "$mode" "${@:2}"
     load_conf
     readonly PREF_KEX PREF_CIPHERS PREF_MACS PREF_HOSTKEY PREF_PUBKEY ALLOW_RSA_PUBKEYS MIN_RSA_BITS BACKUP_KEEP
     command -v sshd >/dev/null || die 3 "sshd not found"
 
     trap 'on_err $LINENO' ERR
     trap cleanup EXIT
+    trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+    [[ -d $PRIVSEP_DIR ]] || install -d -m 0755 "$PRIVSEP_DIR"
     exec 9>"$LOCK"
     flock -w 60 9 || die 3 "lock busy: $LOCK"
 
     case $mode in
-        apply)   snapshot_originals; require_pi_key; install_bin; enforce; install_watchdog ;;
-        enforce) require_pi_key; enforce ;;
+        apply)
+            # At boot without a key, install the watchdog anyway: it hardens once a key is added.
+            if [[ $(readlink -f "$0") == "$(readlink -f "$PMD")" ]] && ! has_pi_key; then install_bin; install_watchdog; fi
+            require_pi_key; snapshot_originals; install_bin; enforce; install_watchdog ;;
+        enforce) revive_watchdog; require_pi_key; enforce ;;
         check)   check ;;
         preflight) preflight ;;
         fix-crlf)  snapshot_originals; fix_crlf ;;
@@ -643,6 +843,10 @@ main() {
         passwords) passwords_cmd "${@:2}" ;;
         remove)  remove ;;
     esac
+    # The hardening is in place, but not as the user configured it.
+    if (( CONF_BAD )) && [[ $mode =~ ^(apply|enforce|check)$ ]]; then
+        die 3 "$CONF_BAD setting(s) in $CONF_FILE refused (see above); defaults are in effect for them"
+    fi
 }
 
 main "$@"
