@@ -201,6 +201,49 @@ t_key_gate() {
     wait
 }
 
+t_valve_retry() {
+    fresh; run apply; run passwords off --yes
+    : >"$AK"
+    : >/run/stub.fail-reload
+    run enforce
+    check_not "reload failed: no claim that password login is back" has 'password login restored' /run/syslog
+    rm -f /run/stub.fail-reload; : >"$CALLS"
+    check_eq "next run without a key: exit 4" 4 "$(rc_of enforce)"
+    check_eq "and it reloads sshd, so password login really is back" 1 "$(reloads)"
+    : >"$CALLS"; run enforce
+    check_eq "and only once" 0 "$(reloads)"
+
+    fresh; run apply; run passwords off --yes
+    : >"$AK"
+    : >/run/stub.kill-on-reload
+    run enforce
+    : >"$CALLS"; run enforce
+    check_eq "killed before the reload: next run reloads" 1 "$(reloads)"
+}
+
+t_host_keys() {
+    fresh; run apply
+    check "good host keys: HostKeyAlgorithms is set" has '^HostKeyAlgorithms ' "$DROPIN"
+
+    # Only the ECDSA key survived: ED25519 and RSA files cut short by a power loss.
+    fresh
+    ssh-keygen -q -t ecdsa -N '' -f /etc/ssh/ssh_host_ecdsa_key
+    : >/etc/ssh/ssh_host_ed25519_key; : >/etc/ssh/ssh_host_rsa_key
+    run apply
+    check_not "no loadable host key fits: HostKeyAlgorithms is left out" has '^HostKeyAlgorithms' "$DROPIN"
+    check "the rest of the policy is applied" has '^KexAlgorithms' "$DROPIN"
+    check "and it is reported" has 'host keys fits' /run/syslog
+    ssh-keygen -q -t ed25519 -N '' -f "$KEYS/new"; cat "$KEYS/new" >/etc/ssh/ssh_host_ed25519_key; rm -f "$KEYS/new"*
+    run enforce
+    check "key repaired: HostKeyAlgorithms is back" has '^HostKeyAlgorithms' "$DROPIN"
+
+    fresh
+    rm -f /etc/ssh/ssh_host_ed25519_key*
+    echo 'PREF_HOSTKEY="ssh-ed25519"' >"$CONF"
+    run apply
+    check_not "conf list without a matching host key is not written" has '^HostKeyAlgorithms' "$DROPIN"
+}
+
 t_unusable_keys() {
     local k; k=$(cat "$KEYS/ed1.pub")
     local -A line=(
@@ -326,7 +369,7 @@ t_installers() {
     check_eq "post_main.d is empty" "" "$(ls -A "$CONFDIR/post_main.d")"
 }
 
-for t in ${TESTS:-t_baseline t_lost_reload t_signal_rollback t_disk_full t_bad_conf t_key_gate t_unusable_keys \
+for t in ${TESTS:-t_baseline t_lost_reload t_signal_rollback t_disk_full t_bad_conf t_key_gate t_valve_retry t_host_keys t_unusable_keys \
          t_passwords_state t_snapshot t_backups t_watchdog t_privsep_dir t_installers}; do
     echo "${t#t_}"
     "$t"

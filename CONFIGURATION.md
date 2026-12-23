@@ -82,6 +82,7 @@ nano ~/.firewalla/config/ssh-hardening.conf          # uncomment / edit lines
 - **Key types:** If any key in `/home/pi/.ssh/authorized_keys` or `/root/.ssh/authorized_keys` is ECDSA, DSA or another non-policy type, `PubkeyAcceptedAlgorithms` is left out entirely.
 - **RSA:** In `auto` mode, any RSA user key keeps RSA accepted. `no` is ignored unless `pi` has an ED25519 key. `RequiredRSASize` is left out if any authorized RSA key, or the RSA host key, is under `MIN_RSA_BITS`.
 - **Algorithm lists:** `PubkeyAcceptedAlgorithms` is left out if your `PREF_PUBKEY` would refuse every key `pi` can log in with.
+- **Host keys:** `HostKeyAlgorithms` is left out (and logged at `err`) if sshd has no loadable host key that fits it, for example when a power loss emptied the ED25519 and RSA key files, or `PREF_HOSTKEY` lists only a type this box has no key for. `sshd -t` accepts such a config, but no client could connect.
 - **Live re-check:** The watchdog watches `authorized_keys`. Adding a key relaxes the matching directive automatically.
 - **Unsupported directives:** Each optional directive is tested with `sshd -t -o …` first and dropped if this sshd doesn't accept it.
 - **Validation:** The new config is checked with `sshd -t` before the live files change, and again afterwards. If the second check fails, both files are restored from backup and sshd is not reloaded.
@@ -107,7 +108,7 @@ ssh-hardening.sh passwords on            # restore Firewalla's default
 
 - `off` is refused unless `pi` has a policy-compatible key (the key gate). It sets `PasswordAuthentication no` and `KbdInteractiveAuthentication no` (or `ChallengeResponseAuthentication no` on older OpenSSH).
 - The choice is saved in `~/.firewalla/config/ssh-hardening.passwords`, so it survives reboots and firmware updates.
-- **Auto-revert:** If `pi`'s last usable key disappears while passwords are off, the watchdog takes the password lines out of the drop-in and reloads sshd. The crypto policy stays. It logs this at `crit`. It first looks again for 3 seconds, so an editor that is just rewriting `authorized_keys` doesn't trigger it. Once a key comes back, `off` is re-applied.
+- **Auto-revert:** If `pi`'s last usable key disappears while passwords are off, the watchdog takes the password lines out of the drop-in and reloads sshd. The crypto policy stays. It logs this at `crit`. It first looks again for 3 seconds, so an editor that is just rewriting `authorized_keys` doesn't trigger it. Once a key comes back, `off` is re-applied. If sshd can't be reloaded, the log says that password login is still off, and every run tries again.
 - If `passwords off` fails or is interrupted, the setting is not saved.
 - Run `passwords on` **before** requesting Firewalla Remote Support.
 - Keep your current session open and test a new key login before you log out.
