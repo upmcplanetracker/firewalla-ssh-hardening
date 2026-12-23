@@ -227,6 +227,22 @@ pubkey_list_ok() {
     return 1
 }
 
+# hostkey_list_ok LIST — true if sshd has a host key it can load that the comma-joined
+# HostKeyAlgorithms LIST offers. Without one every connection ends before login, and `sshd -t` does
+# not notice: a key file cut short by a power loss is skipped with a warning as long as one loads.
+hostkey_list_ok() {
+    local eff f t _
+    eff=$(sshd -T 2>/dev/null) || return 1
+    while read -r _ f; do
+        read -r t _ < <(ssh-keygen -y -P '' -f "$f" 2>/dev/null </dev/null) || continue
+        case $t in
+            ssh-rsa) [[ ,$1, == *,rsa-sha2-* ]] && return 0 ;;
+            ?*)      [[ ,$1, == *,"$t",* ]] && return 0 ;;
+        esac
+    done < <(grep '^hostkey ' <<<"$eff")
+    return 1
+}
+
 # build_dropin — emit the drop-in for this host's OpenSSH and key inventory on stdout.
 build_dropin() {
     local kex ciphers macs hka pka
@@ -259,7 +275,11 @@ build_dropin() {
     printf 'KexAlgorithms %s\n' "$kex"
     printf 'Ciphers %s\n' "$ciphers"
     printf 'MACs %s\n' "$macs"
-    printf 'HostKeyAlgorithms %s\n' "$hka"
+    if hostkey_list_ok "$hka"; then
+        printf 'HostKeyAlgorithms %s\n' "$hka"
+    else
+        log err "none of sshd's host keys fits HostKeyAlgorithms '$hka': skipping it to avoid lockout (missing or damaged key in /etc/ssh? 'ssh-keygen -A' creates missing ones)"
+    fi
     if (( PUBKEY_SAFE )) && probe "PubkeyAcceptedAlgorithms=$pka"; then
         printf 'PubkeyAcceptedAlgorithms %s\n' "$pka"
     fi
@@ -586,19 +606,24 @@ passwords_back_on() {
            && replace_file "$WORK/pw-on" "$DROPIN" && sshd -t; }; then
         rm -f "$DROPIN"
     fi
-    if sshd -t; then reload_sshd && rm -f "$RELOAD_PENDING"; fi
-    log crit "pi has no usable key while passwords were off: password login restored"
+    if sshd -t && reload_sshd; then
+        rm -f "$RELOAD_PENDING"
+        log crit "pi has no usable key while passwords were off: password login restored"
+    else   # RELOAD_PENDING stays: require_pi_key tries again on the next run
+        log crit "pi has no usable key and sshd could not be reloaded: password login is STILL OFF; the next run tries again (at once: enforce)"
+    fi
 }
 
 # require_pi_key — gate for apply/enforce: refuse to harden until key login exists.
 require_pi_key() {
     has_pi_key && return 0
-    if [[ -f $DROPIN ]]; then
+    if [[ -f $DROPIN || -e $RELOAD_PENDING ]]; then
         # Already hardened: authorized_keys may be caught between truncate and write. Look again.
         local _
         for _ in 1 2 3; do sleep 1; has_pi_key && return 0; done
-        # Never leave password login off with no usable key.
-        if grep -qx 'PasswordAuthentication no' "$DROPIN"; then passwords_back_on; fi
+        # Never leave password login off with no usable key. A pending reload counts too: the file
+        # may have been put right by a run that could not reload sshd.
+        if [[ -e $RELOAD_PENDING ]] || grep -qx 'PasswordAuthentication no' "$DROPIN"; then passwords_back_on; fi
     fi
     log err "no policy-compatible key for pi; hardening not applied"
     key_howto
