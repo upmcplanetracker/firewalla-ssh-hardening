@@ -73,14 +73,16 @@ readonly CONF_FILE=/home/pi/.firewalla/config/ssh-hardening.conf   # optional us
 #
 # Algorithm lists are in preference order and are filtered at runtime to what
 # the local OpenSSH supports (ML-KEM needs 9.9+, sntrup 8.5+), so listing a
-# newer algorithm is harmless on older firmware.
+# newer algorithm is harmless on older firmware. ssh-mldsa44-ed25519 (10.4+) is
+# the post-quantum signature: ML-DSA and ED25519 together, so breaking one of
+# them is not enough.
 PREF_KEX=(mlkem768x25519-sha256 sntrup761x25519-sha512 sntrup761x25519-sha512@openssh.com
     curve25519-sha256 curve25519-sha256@libssh.org diffie-hellman-group16-sha512 diffie-hellman-group18-sha512)
 PREF_CIPHERS=(chacha20-poly1305@openssh.com aes256-gcm@openssh.com aes128-gcm@openssh.com
     aes256-ctr aes192-ctr aes128-ctr)
 PREF_MACS=(hmac-sha2-256-etm@openssh.com hmac-sha2-512-etm@openssh.com umac-128-etm@openssh.com)
-PREF_HOSTKEY=(ssh-ed25519 rsa-sha2-512 rsa-sha2-256)
-PREF_PUBKEY=(ssh-ed25519 sk-ssh-ed25519@openssh.com rsa-sha2-512 rsa-sha2-256)
+PREF_HOSTKEY=(ssh-ed25519 ssh-mldsa44-ed25519 rsa-sha2-512 rsa-sha2-256)
+PREF_PUBKEY=(ssh-ed25519 ssh-mldsa44-ed25519 sk-ssh-ed25519@openssh.com rsa-sha2-512 rsa-sha2-256)
 
 # RSA user keys in PubkeyAcceptedAlgorithms:
 #   auto  allow RSA if sshd can enforce MIN_RSA_BITS (RequiredRSASize, OpenSSH
@@ -88,7 +90,7 @@ PREF_PUBKEY=(ssh-ed25519 sk-ssh-ed25519@openssh.com rsa-sha2-512 rsa-sha2-256)
 #         Re-evaluated whenever authorized_keys changes, so adding an RSA key
 #         re-enables RSA automatically.
 #   yes   always allow RSA (any size if sshd < 9.1).
-#   no    never allow RSA. Ignored (treated as auto) unless pi has an ED25519 key.
+#   no    never allow RSA. Ignored (treated as auto) unless pi has an ED25519 or ML-DSA key.
 ALLOW_RSA_PUBKEYS=auto
 MIN_RSA_BITS=3072      # RequiredRSASize when supported; also the preflight WEAK threshold
 BACKUP_KEEP=7          # authorized_keys.bak-* backups kept by fix-crlf / restore-keys (>=1)
@@ -200,11 +202,17 @@ key_inventory() {
     done
 }
 
+# pq_key_ok TYPE — true for a post-quantum key TYPE as `ssh-keygen -l` prints it (MLDSA44-ED25519)
+# whose algorithm (ssh-mldsa44-ed25519) is in PREF_PUBKEY. One OpenSSH adds later counts once it is
+# listed there; until then it is a non-policy type, which never locks anyone out.
+pq_key_ok() { [[ $1 == MLDSA* && " ${PREF_PUBKEY[*]} " == *" ssh-${1,,} "* ]]; }
+
 # assess_keys — set PUBKEY_SAFE / RSA_SAFE / RSA_USER_KEYS / PI_ED25519 so restrictions never lock out a key.
 assess_keys() {
     PUBKEY_SAFE=1 RSA_SAFE=1 RSA_USER_KEYS=0 PI_ED25519=0
     local t b src
     while read -r t b src _; do
+        pq_key_ok "$t" && t=ED25519
         case $t in
             ED25519|ED25519-SK) [[ $src == "${AUTH_KEY_FILES[0]}" ]] && PI_ED25519=1 ;;
             RSA) [[ $src == "$HOST_RSA_PUB" ]] || RSA_USER_KEYS=1
@@ -222,6 +230,7 @@ pubkey_list_ok() {
             ED25519)    [[ ,$1, == *,ssh-ed25519,* ]] && return 0 ;;
             ED25519-SK) [[ ,$1, == *,sk-ssh-ed25519@openssh.com,* ]] && return 0 ;;
             RSA)        (( b >= MIN_RSA_BITS )) && [[ ,$1, == *,rsa-sha2-* ]] && return 0 ;;
+            MLDSA*)     [[ ,$1, == *",ssh-${t,,},"* ]] && return 0 ;;
         esac
     done < <(pi_login_keys)
     return 1
@@ -239,7 +248,7 @@ hostkey_list_ok() {
             ssh-rsa) [[ ,$1, == *,rsa-sha2-* ]] && return 0 ;;
             ?*)      [[ ,$1, == *,"$t",* ]] && return 0 ;;
         esac
-    done < <(grep '^hostkey ' <<<"$eff")
+    done < <(grep -i '^hostkey ' <<<"$eff")   # newer sshd -T prints "HostKey"
     return 1
 }
 
@@ -257,7 +266,7 @@ build_dropin() {
     case $ALLOW_RSA_PUBKEYS in
         yes) allow_rsa=1 ;;
         no)  if (( PI_ED25519 )); then allow_rsa=0
-             else log warning "ALLOW_RSA_PUBKEYS=no ignored: pi has no ED25519 key (treating as auto)"
+             else log warning "ALLOW_RSA_PUBKEYS=no ignored: pi has no ED25519 or ML-DSA key (treating as auto)"
                   (( req_rsa || RSA_USER_KEYS )) || allow_rsa=0; fi ;;
         *)   (( req_rsa || RSA_USER_KEYS )) || allow_rsa=0 ;;
     esac
@@ -575,6 +584,7 @@ pi_login_keys() {
 has_pi_key() {
     local t b found=1
     while read -r t b _; do
+        pq_key_ok "$t" && found=0
         case $t in
             ED25519|ED25519-SK) found=0 ;;
             RSA) (( b >= MIN_RSA_BITS )) && found=0 ;;
@@ -810,18 +820,18 @@ fix_crlf() {
 preflight() {
     local t b src fp comment verdict note weak=0 block=0 dup=0
     local -A seen=()
-    printf '%-7s  %-11s  %-50s  %s\n' VERDICT KEY FINGERPRINT "COMMENT  [FILE]"
+    printf '%-7s  %-19s  %-50s  %s\n' VERDICT KEY FINGERPRINT "COMMENT  [FILE]"
     while read -r t b src fp comment; do
         note=""
         case $t in
             ED25519|ED25519-SK) verdict=OK ;;
             RSA) if (( b >= MIN_RSA_BITS )); then verdict=OK; else verdict=WEAK; weak=1; fi ;;
-            *)   verdict=BLOCK; block=1 ;;
+            *)   if pq_key_ok "$t"; then verdict=OK; else verdict=BLOCK; block=1; fi ;;
         esac
         [[ $src == "${AUTH_KEY_FILES[0]}" ]] || note="  [$src]"
         if [[ -n ${seen[$src $fp]:-} ]]; then note+="  (duplicate)"; dup=1; fi
         seen[$src $fp]=1
-        printf '%-7s  %-11s  %-50s  %s%s\n' "$verdict" "$t-$b" "$fp" "${comment:-<no comment>}" "$note"
+        printf '%-7s  %-19s  %-50s  %s%s\n' "$verdict" "$t-$b" "$fp" "${comment:-<no comment>}" "$note"
     done < <(key_inventory)
     (( weak ))  && echo "WEAK : RSA < $MIN_RSA_BITS bits -> RequiredRSASize (OpenSSH 9.1+) / ED25519-only mode skipped. Remove/replace that key."
     (( dup ))   && echo "DUP  : same key listed more than once; harmless, safe to prune."

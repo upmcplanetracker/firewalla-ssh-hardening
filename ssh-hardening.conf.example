@@ -14,7 +14,7 @@
 # OpenSSH version: handled automatically. Works on any Firewalla OpenSSH (8.9p1
 # on current firmware). Algorithms are filtered with `ssh -Q` and each optional
 # directive is probed with `sshd -t` on every run, so newer features (ML-KEM 9.9+,
-# RequiredRSASize 9.1+) switch on by themselves after a firmware update. Nothing
+# RequiredRSASize 9.1+, ML-DSA keys 10.4+) switch on by themselves after a firmware update. Nothing
 # here needs changing for 8.9; the defaults are already the safe choice.
 
 # RSA user keys in PubkeyAcceptedAlgorithms: auto | yes | no   (default: auto)
@@ -22,7 +22,7 @@
 #         RSA key is in authorized_keys; otherwise ED25519-only. Re-checked
 #         whenever authorized_keys changes.
 #   yes   always allow RSA (any key size if OpenSSH < 9.1).
-#   no    ED25519-only. Ignored unless pi has an ED25519 key (lockout guard).
+#   no    never RSA. Ignored unless pi has an ED25519 or ML-DSA key (lockout guard).
 #ALLOW_RSA_PUBKEYS=auto
 
 # Minimum RSA key size: RequiredRSASize (OpenSSH 9.1+) and preflight's WEAK flag. 2048-16384.
@@ -36,8 +36,8 @@
 #PREF_KEX="mlkem768x25519-sha256 sntrup761x25519-sha512 sntrup761x25519-sha512@openssh.com curve25519-sha256 curve25519-sha256@libssh.org diffie-hellman-group16-sha512 diffie-hellman-group18-sha512"
 #PREF_CIPHERS="chacha20-poly1305@openssh.com aes256-gcm@openssh.com aes128-gcm@openssh.com aes256-ctr aes192-ctr aes128-ctr"
 #PREF_MACS="hmac-sha2-256-etm@openssh.com hmac-sha2-512-etm@openssh.com umac-128-etm@openssh.com"
-#PREF_HOSTKEY="ssh-ed25519 rsa-sha2-512 rsa-sha2-256"
-#PREF_PUBKEY="ssh-ed25519 sk-ssh-ed25519@openssh.com rsa-sha2-512 rsa-sha2-256"
+#PREF_HOSTKEY="ssh-ed25519 ssh-mldsa44-ed25519 rsa-sha2-512 rsa-sha2-256"
+#PREF_PUBKEY="ssh-ed25519 ssh-mldsa44-ed25519 sk-ssh-ed25519@openssh.com rsa-sha2-512 rsa-sha2-256"
 
 # Example: PQ-only key exchange (clients older than OpenSSH 8.5 can no longer connect):
 #PREF_KEX="mlkem768x25519-sha256 sntrup761x25519-sha512 sntrup761x25519-sha512@openssh.com"
