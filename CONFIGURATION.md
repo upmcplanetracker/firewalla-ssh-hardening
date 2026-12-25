@@ -41,13 +41,15 @@ Each list is in preference order and filtered by `ssh -Q` to what the local Open
 | `KexAlgorithms` | `mlkem768x25519-sha256`, `sntrup761x25519-sha512(@openssh.com)`, `curve25519-sha256(@libssh.org)`, `diffie-hellman-group16/18-sha512` | `sntrup761x25519` (PQ hybrid) is first. ML-KEM needs 9.9+ and is added automatically when available. Classical algorithms are kept only as a fallback for older clients |
 | `Ciphers` | `chacha20-poly1305`, `aes256/128-gcm`, `aes256/192/128-ctr` | All active. No CBC, no 3DES |
 | `MACs` | `hmac-sha2-256/512-etm`, `umac-128-etm` | All active. Encrypt-then-MAC only, no SHA-1 |
-| `HostKeyAlgorithms` | `ssh-ed25519`, `rsa-sha2-512/256` | Active. The ECDSA host key stays on disk but is never offered. No `ssh-rsa` (SHA-1) |
-| `PubkeyAcceptedAlgorithms` | `ssh-ed25519`, `sk-ssh-ed25519`, `rsa-sha2-512/256` | **RSA is included only if needed** (`ALLOW_RSA_PUBKEYS=auto`): ED25519-only when no RSA user keys are present. **Guarded** (see below) |
+| `HostKeyAlgorithms` | `ssh-ed25519`, `ssh-mldsa44-ed25519`, `rsa-sha2-512/256` | Active, without ML-DSA (needs 10.4+). The ECDSA host key stays on disk but is never offered. No `ssh-rsa` (SHA-1) |
+| `PubkeyAcceptedAlgorithms` | `ssh-ed25519`, `ssh-mldsa44-ed25519`, `sk-ssh-ed25519`, `rsa-sha2-512/256` | **RSA is included only if needed** (`ALLOW_RSA_PUBKEYS=auto`): ED25519-only when no RSA user keys are present. **Guarded** (see below) |
 | `RequiredRSASize` | `MIN_RSA_BITS` (3072) | Not available (needs 9.1+). Skipped and logged |
 | `MaxStartups` | `10:30:60` | Active. DHEat mitigation |
 | `PerSourceMaxStartups` / `PerSourceNetBlockSize` | `3` / `32:128` | Active. Upstream added these in 9.8 and Ubuntu backported them. Each optional directive is probed, so it's used wherever it exists |
 
 **Why RSA is dropped automatically:** sshd 8.9 can't enforce a minimum RSA key size. With `ALLOW_RSA_PUBKEYS=auto`, RSA user keys are accepted only when sshd can enforce `RequiredRSASize`, or when an RSA key is actually in `authorized_keys` (so nobody is locked out). If someone later adds an RSA key, the watchdog sees the change and turns RSA back on.
+
+**Post-quantum keys:** OpenSSH 10.4 added `ssh-mldsa44-ed25519`, which signs with ML-DSA and ED25519 together. The policy already accepts it for user and host keys and treats it like ED25519, so it can be used as soon as Firewalla ships an OpenSSH that has it. Until then, **keep an ED25519 key**: sshd 8.9 skips ML-DSA lines in `authorized_keys`, so such a key can't log in and doesn't count for the key gate. The part that matters today, the key exchange, is already post-quantum with `sntrup761x25519`.
 
 ## Changing settings
 
@@ -55,7 +57,7 @@ The adjustable settings are listed in the `USER SETTINGS` block at the top of `s
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `ALLOW_RSA_PUBKEYS` | `auto` | `auto` as described above. `yes` always allows RSA (any size on OpenSSH < 9.1). `no` is ED25519-only, but is ignored unless `pi` has an ED25519 key |
+| `ALLOW_RSA_PUBKEYS` | `auto` | `auto` as described above. `yes` always allows RSA (any size on OpenSSH < 9.1). `no` never allows RSA, but is ignored unless `pi` has an ED25519 or ML-DSA key |
 | `MIN_RSA_BITS` | `3072` | `RequiredRSASize` (9.1+) and preflight's `WEAK` threshold. Must be ≥ 2048 |
 | `BACKUP_KEEP` | `7` | Number of `authorized_keys.bak-*` backups kept. Must be ≥ 1 |
 | `PREF_KEX`, `PREF_CIPHERS`, `PREF_MACS`, `PREF_HOSTKEY`, `PREF_PUBKEY` | see Policy | Algorithm lists in preference order. Unsupported entries are dropped automatically |
@@ -77,10 +79,10 @@ nano ~/.firewalla/config/ssh-hardening.conf          # uncomment / edit lines
 
 ## Lockout guards
 
-- **Key gate:** `apply` and `enforce` (and `install.sh`) **stop without changing anything** unless `pi` has at least one ED25519, ED25519-SK or RSA ≥ `MIN_RSA_BITS` key in `/home/pi/.ssh/authorized_keys`. They log the reason and print the steps for creating a key.
+- **Key gate:** `apply` and `enforce` (and `install.sh`) **stop without changing anything** unless `pi` has at least one ED25519, ED25519-SK, ML-DSA or RSA ≥ `MIN_RSA_BITS` key in `/home/pi/.ssh/authorized_keys`. They log the reason and print the steps for creating a key.
 - **What counts as a login key:** forced-command keys (`command="..."`, such as the `ntp-ctl status` key for firewalla-nts-top's Hosts view), `cert-authority` lines and entries past their `expiry-time` don't count. Neither does anything while sshd's `StrictModes` would ignore the file (`~`, `~/.ssh` or `authorized_keys` writable by others). The check can't tell whether you hold the matching private key, so always test a new login.
 - **Key types:** If any key in `/home/pi/.ssh/authorized_keys` or `/root/.ssh/authorized_keys` is ECDSA, DSA or another non-policy type, `PubkeyAcceptedAlgorithms` is left out entirely.
-- **RSA:** In `auto` mode, any RSA user key keeps RSA accepted. `no` is ignored unless `pi` has an ED25519 key. `RequiredRSASize` is left out if any authorized RSA key, or the RSA host key, is under `MIN_RSA_BITS`.
+- **RSA:** In `auto` mode, any RSA user key keeps RSA accepted. `no` is ignored unless `pi` has an ED25519 or ML-DSA key. `RequiredRSASize` is left out if any authorized RSA key, or the RSA host key, is under `MIN_RSA_BITS`.
 - **Algorithm lists:** `PubkeyAcceptedAlgorithms` is left out if your `PREF_PUBKEY` would refuse every key `pi` can log in with.
 - **Host keys:** `HostKeyAlgorithms` is left out (and logged at `err`) if sshd has no loadable host key that fits it, for example when a power loss emptied the ED25519 and RSA key files, or `PREF_HOSTKEY` lists only a type this box has no key for. `sshd -t` accepts such a config, but no client could connect.
 - **Live re-check:** The watchdog watches `authorized_keys`. Adding a key relaxes the matching directive automatically.
@@ -218,7 +220,7 @@ Expect `kex: algorithm: sntrup761x25519-sha512…` on today's Firewalla, or `mlk
 
 ## Running the tests
 
-`tests/run-tests.sh` runs the scripts against the real `sshd` of the machine in a private mount namespace: killed runs, full disks, broken config files, a wrong clock, unusable keys. It needs root and `openssh-server`. CI runs it on Ubuntu 22.04 (OpenSSH 8.9, as on Firewalla), 24.04 and 26.04. Don't run it on the Firewalla.
+`tests/run-tests.sh` runs the scripts against the real `sshd` of the machine in a private mount namespace: killed runs, full disks, broken config files, a wrong clock, unusable keys. It needs root and `openssh-server`. CI runs it on Ubuntu 22.04 (OpenSSH 8.9, as on Firewalla), 24.04, 26.04 and 26.10 (first with post-quantum keys). Don't run it on the Firewalla.
 ```bash
 sudo tests/run-tests.sh
 ```

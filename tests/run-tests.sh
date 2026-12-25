@@ -272,6 +272,28 @@ t_unusable_keys() {
     check_not "algorithm list that would refuse pi's only key is not written" has '^PubkeyAccepted' "$DROPIN"
 }
 
+# ML-DSA + ED25519 keys, OpenSSH 10.4 and later.
+t_pq_keys() {
+    if ! grep -qx ssh-mldsa44-ed25519 < <(ssh -Q key-sig); then echo "  (not in this OpenSSH)"; return; fi
+    [[ -f $KEYS/pq ]] || ssh-keygen -q -t mldsa44-ed25519 -N '' -C comment-pq -f "$KEYS/pq"
+    fresh; install -m 600 "$KEYS/pq.pub" "$AK"
+    check_eq "a post-quantum key alone passes the key gate" 0 "$(rc_of apply)"
+    check "and stays accepted" has '^PubkeyAcceptedAlgorithms .*ssh-mldsa44-ed25519' "$DROPIN"
+    run preflight
+    check "preflight says OK" grep -qE '^OK +MLDSA44-ED25519-' "$OUT"
+    run passwords off --yes; run enforce
+    check "the safety valve does not take it for a missing key" eff "passwordauthentication no"
+    echo 'ALLOW_RSA_PUBKEYS=no' >"$CONF"; run enforce
+    check_not "ALLOW_RSA_PUBKEYS=no is honoured" has '^PubkeyAcceptedAlgorithms .*rsa' "$DROPIN"
+
+    fresh; cat "$KEYS/pq.pub" >>"$AK"
+    echo 'PREF_PUBKEY="ssh-ed25519"' >"$CONF"; run apply
+    check_not "not in the user's own list: no restriction that would lock it out" has '^PubkeyAccepted' "$DROPIN"
+
+    fresh; ssh-keygen -q -t mldsa44-ed25519 -N '' -f /etc/ssh/ssh_host_mldsa44_ed25519_key; run apply
+    check "a post-quantum host key is offered" has '^HostKeyAlgorithms .*ssh-mldsa44-ed25519' "$DROPIN"
+}
+
 t_passwords_state() {
     fresh; run apply
     : >/run/stub.fail-reload
@@ -369,7 +391,7 @@ t_installers() {
     check_eq "post_main.d is empty" "" "$(ls -A "$CONFDIR/post_main.d")"
 }
 
-for t in ${TESTS:-t_baseline t_lost_reload t_signal_rollback t_disk_full t_bad_conf t_key_gate t_valve_retry t_host_keys t_unusable_keys \
+for t in ${TESTS:-t_baseline t_lost_reload t_signal_rollback t_disk_full t_bad_conf t_key_gate t_valve_retry t_host_keys t_unusable_keys t_pq_keys \
          t_passwords_state t_snapshot t_backups t_watchdog t_privsep_dir t_installers}; do
     echo "${t#t_}"
     "$t"

@@ -5,7 +5,7 @@
 #   ./install.sh
 #
 # Refuses to install unless pi already has an SSH key the policy accepts
-# (ED25519 / ED25519-SK / RSA >= 3072), so you can't harden your way out of access.
+# (ED25519 / ED25519-SK / ML-DSA / RSA >= 3072), so you can't harden your way out of access.
 
 set -Eeuo pipefail
 
