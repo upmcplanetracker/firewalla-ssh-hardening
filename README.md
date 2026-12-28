@@ -69,6 +69,18 @@ Full policy, safety guards, modes, exit codes and troubleshooting: **[CONFIGURAT
 - NIST FIPS 203, ML-KEM: <https://csrc.nist.gov/pubs/fips/203/final>
 - OpenSSH, *Post-Quantum Cryptography*: <https://www.openssh.com/pq.html>
 
+## Related Firewalla repos
+
+- [firewalla-unbound-blocktop: dashboard of what Unbound blocks](https://github.com/upmcplanetracker/firewalla-unbound-blocktop)
+- [firewalla-nts-top: dashboard and editor for the NTS time setup](https://github.com/upmcplanetracker/firewalla-nts-top)
+- [ntpd-rs-nts-for-firewalla: encrypted time (NTS) and NTP intercept](https://github.com/upmcplanetracker/ntpd-rs-nts-for-firewalla)
+- [firewalla-huge-blocklists: big blocklists for Unbound](https://github.com/upmcplanetracker/firewalla-huge-blocklists)
+- [firewalla-unbound-DoT-config: DNS-over-TLS for Unbound](https://github.com/upmcplanetracker/firewalla-unbound-DoT-config)
+
+## Hobby project
+
+I'm a hobbyist. This isn't meant for sale, and I never intend to make money from this repository. No thanks needed: I'm not doing this for attention.
+
 ## License
 
 MIT

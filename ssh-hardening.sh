@@ -378,6 +378,10 @@ verify() {
             bad=1
         fi
     done <"$DROPIN"
+    if passwords_disabled; then
+        got=$(match_passwords)
+        [[ -z $got ]] || { log err "password login is off, but a Match block turns it back on for some connections: $got"; bad=1; }
+    fi
     return "$bad"
 }
 
@@ -572,6 +576,41 @@ strict_modes_ok() {
     done
 }
 
+# sshd_reads_keys — false if sshd accepts no key from pi's authorized_keys, whatever is in it: public
+# key login is off, or AuthorizedKeysFile points elsewhere. Asked for pi, so `Match User pi` counts.
+sshd_reads_keys() {
+    local eff line f
+    local -a files
+    eff=$(sshd -T -C user=pi,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22 2>/dev/null) || return 0
+    if grep -qix 'pubkeyauthentication no' <<<"$eff"; then
+        log warning "sshd has PubkeyAuthentication off for pi: no key can log in"
+        return 1
+    fi
+    line=$(grep -im1 '^authorizedkeysfile ' <<<"$eff") || return 0
+    read -r -a files <<<"${line#* }"
+    for f in "${files[@]}"; do
+        f=${f//"%h"/"/home/pi"}; f=${f//"%u"/pi}
+        [[ $f == /* ]] || f=/home/pi/$f
+        [[ $f == "${AUTH_KEY_FILES[0]}" ]] && return 0
+    done
+    log warning "sshd reads pi's keys from '${line#* }' (AuthorizedKeysFile), not from ${AUTH_KEY_FILES[0]}"
+    return 1
+}
+
+# match_passwords — "FILE:LINE" of every Match block entry that turns a password login on. Match beats
+# the drop-in wherever it stands, and `sshd -T` leaves Match blocks out.
+match_passwords() {
+    local f files=("$SSHD_CONFIG")
+    for f in "$DROPIN_DIR"/*.conf; do [[ -f $f && $f != "$DROPIN" ]] && files+=("$f"); done
+    awk '
+        FNR == 1 { inmatch = 0 }
+        { line = tolower($0); sub(/^[ \t]+/, "", line) }
+        line ~ /^match[ \t=]/ { inmatch = 1; next }
+        inmatch && line ~ /^(password|kbdinteractive|challengeresponse|keyboardinteractive)authentication[ \t=]+"?yes/ {
+            printf "%s%s:%d", (n++ ? ", " : ""), FILENAME, FNR
+        }' "${files[@]}" 2>/dev/null || true
+}
+
 # pi_login_keys — "TYPE BITS" per entry of pi_login_lines.
 pi_login_keys() {
     [[ -s ${AUTH_KEY_FILES[0]} ]] || return 0
@@ -590,14 +629,15 @@ has_pi_key() {
             RSA) (( b >= MIN_RSA_BITS )) && found=0 ;;
         esac
     done < <(pi_login_keys)
-    (( found == 0 )) && strict_modes_ok
+    (( found == 0 )) && sshd_reads_keys && strict_modes_ok
 }
 
 # key_howto — instructions printed whenever the key gate stops the script.
 key_howto() {
     cat >&2 <<EOF
 STOPPED: pi has no usable ED25519 or RSA>=$MIN_RSA_BITS login key in ${AUTH_KEY_FILES[0]}
-(forced-command, expired and cert-authority entries don't count). Nothing was hardened. Set up key login first, from your computer (not the Firewalla):
+(forced-command, expired and cert-authority entries don't count, nor does any key while sshd is set
+not to accept it: sudo journalctl -t $NAME -b). Nothing was hardened. Set up key login first, from your computer (not the Firewalla):
   ssh-keygen -t ed25519
   ssh-copy-id pi@<firewalla-ip>
   ssh pi@<firewalla-ip>      # must log in without the SSH password
@@ -645,10 +685,14 @@ passwords_disabled() { [[ -f $PW_STATE ]] && [[ $(tr -d '[:space:]' <"$PW_STATE"
 
 # passwords_cmd on|off|status [--yes] — toggle password SSH login, with lockout warning on 'off'.
 passwords_cmd() {
-    local action=${1:-status} yes=${2:-} reply
+    local action=${1:-status} yes=${2:-} reply over
     case $action in
         status)
-            if passwords_disabled; then echo "configured: off"; else echo "configured: on"; password_advisory; fi
+            if passwords_disabled; then
+                echo "configured: off"
+                over=$(match_passwords)
+                [[ -z $over ]] || echo "WARNING: a Match block turns password login back on for some connections: $over"
+            else echo "configured: on"; password_advisory; fi
             sshd -T 2>/dev/null | grep -iE '^(passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication) ' | sed 's/^/effective:  /' || true
             ;;
         on)
@@ -660,6 +704,8 @@ passwords_cmd() {
             ;;
         off)
             require_pi_key
+            over=$(match_passwords)
+            [[ -z $over ]] || die 2 "nothing was changed: a Match block turns password login back on for some connections, whatever this script sets. Remove it first: $over"
             cat >&2 <<'WARN'
 WARNING: disabling SSH password login.
   - If your key is lost, or authorized_keys is wiped, you may be LOCKED OUT
