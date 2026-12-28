@@ -586,7 +586,7 @@ sshd_reads_keys() {
         log warning "sshd has PubkeyAuthentication off for pi: no key can log in"
         return 1
     fi
-    line=$(grep -im1 '^authorizedkeysfile ' <<<"$eff") || return 0
+    line=$(grep -im1 '^authorizedkeysfile ' <<<"$eff") || line="authorizedkeysfile none"   # 10.5 leaves "none" out
     read -r -a files <<<"${line#* }"
     for f in "${files[@]}"; do
         f=${f//"%h"/"/home/pi"}; f=${f//"%u"/pi}
