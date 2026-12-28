@@ -80,7 +80,7 @@ nano ~/.firewalla/config/ssh-hardening.conf          # uncomment / edit lines
 ## Lockout guards
 
 - **Key gate:** `apply` and `enforce` (and `install.sh`) **stop without changing anything** unless `pi` has at least one ED25519, ED25519-SK, ML-DSA or RSA ≥ `MIN_RSA_BITS` key in `/home/pi/.ssh/authorized_keys`. They log the reason and print the steps for creating a key.
-- **What counts as a login key:** forced-command keys (`command="..."`, such as the `ntp-ctl status` key for firewalla-nts-top's Hosts view), `cert-authority` lines and entries past their `expiry-time` don't count. Neither does anything while sshd's `StrictModes` would ignore the file (`~`, `~/.ssh` or `authorized_keys` writable by others). The check can't tell whether you hold the matching private key, so always test a new login.
+- **What counts as a login key:** forced-command keys (`command="..."`, such as the `ntp-ctl status` key for firewalla-nts-top's Hosts view), `cert-authority` lines and entries past their `expiry-time` don't count. Neither does anything while sshd ignores the file: `PubkeyAuthentication no`, an `AuthorizedKeysFile` that points elsewhere (also in a `Match User pi` block), or `StrictModes` with `~`, `~/.ssh` or `authorized_keys` writable by others. The check can't tell whether you hold the matching private key, so always test a new login.
 - **Key types:** If any key in `/home/pi/.ssh/authorized_keys` or `/root/.ssh/authorized_keys` is ECDSA, DSA or another non-policy type, `PubkeyAcceptedAlgorithms` is left out entirely.
 - **RSA:** In `auto` mode, any RSA user key keeps RSA accepted. `no` is ignored unless `pi` has an ED25519 or ML-DSA key. `RequiredRSASize` is left out if any authorized RSA key, or the RSA host key, is under `MIN_RSA_BITS`.
 - **Algorithm lists:** `PubkeyAcceptedAlgorithms` is left out if your `PREF_PUBKEY` would refuse every key `pi` can log in with.
@@ -112,6 +112,7 @@ ssh-hardening.sh passwords on            # restore Firewalla's default
 - The choice is saved in `~/.firewalla/config/ssh-hardening.passwords`, so it survives reboots and firmware updates.
 - **Auto-revert:** If `pi`'s last usable key disappears while passwords are off, the watchdog takes the password lines out of the drop-in and reloads sshd. The crypto policy stays. It logs this at `crit`. It first looks again for 3 seconds, so an editor that is just rewriting `authorized_keys` doesn't trigger it. Once a key comes back, `off` is re-applied. If sshd can't be reloaded, the log says that password login is still off, and every run tries again.
 - If `passwords off` fails or is interrupted, the setting is not saved.
+- **`Match` blocks:** a `Match` block elsewhere in the sshd config with `PasswordAuthentication yes` (or keyboard-interactive) wins over this script for the connections it matches. `passwords off` then refuses (exit 2) and names the line. If one is added later, `check` and `passwords status` report it.
 - Run `passwords on` **before** requesting Firewalla Remote Support.
 - Keep your current session open and test a new key login before you log out.
 
@@ -191,7 +192,7 @@ ssh-hardening.sh [apply|enforce|check|preflight|fix-crlf|restore-keys [--yes]|re
 |---|---|
 | 0 | OK |
 | 1 | `sshd -t` failed, a file couldn't be written, or sshd couldn't be reloaded. Rolled back |
-| 2 | Effective config ≠ policy (something earlier in the config overrides it) |
+| 2 | Effective config ≠ policy (something earlier in the config, or a `Match` block, overrides it) |
 | 3 | Usage or environment, or an invalid `ssh-hardening.conf` value (hardening applied, that key's default used) |
 | 4 | Key gate: no policy-compatible key for `pi` (nothing applied) |
 | 5 | Aborted: `passwords off` or `restore-keys` not confirmed, or no terminal without `--yes` |

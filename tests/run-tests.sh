@@ -272,6 +272,41 @@ t_unusable_keys() {
     check_not "algorithm list that would refuse pi's only key is not written" has '^PubkeyAccepted' "$DROPIN"
 }
 
+# Settings elsewhere in sshd_config that decide who can log in.
+t_other_config() {
+    local n
+    local -A off=(
+        [PubkeyAuthentication]='PubkeyAuthentication no'
+        [PubkeyAuthentication-for-pi]=$'Match User pi\n  PubkeyAuthentication no'
+        [AuthorizedKeysFile]='AuthorizedKeysFile /etc/ssh/keys/%u'
+        [AuthorizedKeysFile-none]='AuthorizedKeysFile none'
+    )
+    for n in "${!off[@]}"; do
+        fresh; printf '%s\n' "${off[$n]}" >>"$CFG"
+        check_eq "$n: keys can't log in, so passwords stay on" 4 "$(rc_of passwords off --yes)"
+        check "$n: effective" eff "passwordauthentication yes"
+    done
+    for n in .ssh/authorized_keys %h/.ssh/authorized_keys '/home/%u/.ssh/authorized_keys /etc/x'; do
+        fresh; echo "AuthorizedKeysFile $n" >>"$CFG"
+        check_eq "AuthorizedKeysFile $n is pi's file" 0 "$(rc_of passwords off --yes)"
+    done
+    fresh; run apply; run passwords off --yes; echo 'PubkeyAuthentication no' >>"$CFG"; run enforce
+    check "keys turned off later: password login comes back" eff "passwordauthentication yes"
+
+    fresh; printf 'Match Address 192.168.0.0/16\n  X11Forwarding no\n  passwordauthentication=yes\n' >>"$CFG"
+    check_eq "Match block that turns passwords on: off is refused" 2 "$(rc_of passwords off --yes)"
+    check "and names the line" has "sshd_config:[0-9]" "$OUT"
+    check_not "and is not remembered" [ -e "$PW" ]
+    check_eq "with passwords on it is no problem" 0 "$(rc_of enforce)"
+    fresh; run apply; run passwords off --yes
+    printf 'Match User x\n  KbdInteractiveAuthentication yes\n' >/etc/ssh/sshd_config.d/50-other.conf
+    check_eq "added later: check fails" 2 "$(rc_of check)"
+    run passwords status
+    check "and status says so" has "50-other.conf:2" "$OUT"
+    fresh; printf 'Match User x\n  PasswordAuthentication no\n' >>"$CFG"
+    check_eq "Match block that turns passwords off is fine" 0 "$(rc_of passwords off --yes)"
+}
+
 # ML-DSA + ED25519 keys, OpenSSH 10.4 and later.
 t_pq_keys() {
     if ! grep -qx ssh-mldsa44-ed25519 < <(ssh -Q key-sig); then echo "  (not in this OpenSSH)"; return; fi
@@ -391,7 +426,7 @@ t_installers() {
     check_eq "post_main.d is empty" "" "$(ls -A "$CONFDIR/post_main.d")"
 }
 
-for t in ${TESTS:-t_baseline t_lost_reload t_signal_rollback t_disk_full t_bad_conf t_key_gate t_valve_retry t_host_keys t_unusable_keys t_pq_keys \
+for t in ${TESTS:-t_baseline t_lost_reload t_signal_rollback t_disk_full t_bad_conf t_key_gate t_valve_retry t_host_keys t_unusable_keys t_other_config t_pq_keys \
          t_passwords_state t_snapshot t_backups t_watchdog t_privsep_dir t_installers}; do
     echo "${t#t_}"
     "$t"
