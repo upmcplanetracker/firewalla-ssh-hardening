@@ -1,7 +1,7 @@
 # ssh-hardening.conf — optional overrides for firewalla-ssh-hardening.
 #
 # Copy to:  /home/pi/.firewalla/config/ssh-hardening.conf
-# Apply:    ~/.firewalla/config/post_main.d/ssh-hardening.sh enforce
+# Apply:    happens by itself when you save it (or: ssh-hardening.sh enforce)
 # Verify:   ~/.firewalla/config/post_main.d/ssh-hardening.sh check
 #           (first line shows "config: N override(s) from ...")
 #

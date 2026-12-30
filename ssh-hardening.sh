@@ -6,9 +6,9 @@
 # Firewalla's root FS is an overlay that resets on reboot/firmware update, so
 # this runs every boot from post_main.d. It then installs *runtime* systemd
 # units (/run, no persistent footprint) that re-enforce whenever sshd_config,
-# the drop-in dir, or authorized_keys change, plus hourly.
+# the drop-in dir, authorized_keys or ssh-hardening.conf change, plus hourly.
 #
-# Usage: ssh-hardening.sh [apply|enforce|check|preflight|fix-crlf|restore-keys [--yes]|remove|passwords on|off|status [--yes]|-V|-h]
+# Usage: ssh-hardening.sh [apply|enforce|check|preflight|fix-crlf|restore-keys [--yes]|remove|passwords on|off|status [--yes]|test-alert|-V|-h]
 #   apply      (default) enforce + install watchdog units     <- post_main.d
 #   enforce    fix drift, validate, reload, verify            <- watchdog
 #   check      read-only; exit 0 iff effective config matches policy
@@ -22,6 +22,7 @@
 #   passwords  on|off|status: toggle password SSH login (persists across reboot).
 #              'off' needs a pi key + typed confirmation (or --yes). Auto-reverts
 #              to 'on' if pi's last usable key disappears.
+#   test-alert send a test alert (settings: ssh-hardening-notify.conf, see CONFIGURATION.md)
 #   -V         print the version of this script
 #
 # Exit: 0 ok | 1 sshd -t failed (rolled back) | 2 effective config != policy
@@ -34,7 +35,7 @@ umask 022
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 readonly NAME=firewalla-ssh-hardening
-readonly VERSION=1.1.3                          # same as the release tag
+readonly VERSION=1.2.0                          # same as the release tag
 readonly SSHD_CONFIG=/etc/ssh/sshd_config
 readonly DROPIN_DIR=/etc/ssh/sshd_config.d
 readonly DROPIN=$DROPIN_DIR/00-$NAME.conf       # 00- so no other drop-in sorts ahead (first match wins)
@@ -52,6 +53,9 @@ readonly HOST_RSA_PUB=/etc/ssh/ssh_host_rsa_key.pub
 readonly PW_STATE=/home/pi/.firewalla/config/ssh-hardening.passwords   # persistent; 'off' or absent
 
 readonly CONF_FILE=/home/pi/.firewalla/config/ssh-hardening.conf   # optional user overrides
+# Alert settings: the first of these that exists. The second is firewalla-huge-blocklists' (same format).
+readonly NOTIFY_FILES=(/home/pi/.firewalla/config/ssh-hardening-notify.conf /home/pi/.firewalla/config/blocklists-notify.conf)
+readonly ALERT_STATE=/run/$NAME.alerted     # + -KEY; when an alert was last sent
 
 # ============================== USER SETTINGS ==============================
 # HOW TO CHANGE THESE (pick one):
@@ -69,7 +73,7 @@ readonly CONF_FILE=/home/pi/.firewalla/config/ssh-hardening.conf   # optional us
 #     will then need `git stash` first. Do NOT edit the copy in post_main.d
 #     directly: the next ./install.sh overwrites it.
 #
-#  After either: run `ssh-hardening.sh enforce` (or reboot), then `check`.
+#  Changes to the conf file are applied by themselves; `check` shows the result.
 #  Never edit /etc/ssh/sshd_config.d/00-firewalla-ssh-hardening.conf: it is
 #  regenerated on every boot and on any drift.
 #
@@ -103,6 +107,10 @@ ARMED=0        # 1 while live files are being modified
 PW_UNDO=0      # 1 while a new 'passwords off' is not in effect yet
 CONF_BAD=0     # number of $CONF_FILE values that were refused
 TMP_FILES=()   # temp files next to their targets; removed on exit
+WATCHDOG=${SSH_HARDENING_WATCHDOG:-0}   # 1 when started by our systemd unit: only then alerts are sent
+DRIFT=()       # what this run found changed and put right
+ERRORS=()      # messages logged as err or crit
+ALERTS=()      # KEY, COOLDOWN, TITLE, MESSAGE of each alert to send when the lock is free again
 
 # conf_bad MSG... — a value in $CONF_FILE is refused; its default stays in effect. Stopping here
 # instead would leave the box unhardened after a reboot, and block 'passwords on' and 'remove'.
@@ -158,6 +166,7 @@ load_conf() {
 # systemd, where they are in the journal already.
 log() {
     local lvl=$1; shift
+    [[ $lvl != err && $lvl != crit ]] || ERRORS+=("$*")
     logger -t "$NAME" -p "auth.$lvl" -- "$*" || true
     if [[ -t 2 ]] || { [[ $lvl == err || $lvl == crit ]] && [[ -z ${INVOCATION_ID:-} ]]; }; then
         printf '[%s] %s\n' "$lvl" "$*" >&2 || true
@@ -351,7 +360,119 @@ cleanup() {
     fi
     (( ${#TMP_FILES[@]} )) && rm -f -- "${TMP_FILES[@]}"
     [[ -n $WORK ]] && rm -rf -- "$WORK"
+    [[ $WATCHDOG != 1 ]] || report "$rc"
     return 0
+}
+
+# alert KEY COOLDOWN TITLE MESSAGE — have an alert sent at the end of a watchdog run, unless one with
+# this KEY went out less than COOLDOWN seconds ago.
+alert() { ALERTS+=("$@"); }
+
+# report RC — end of a watchdog run: queue what happened, then send it. After the lock is released:
+# a slow server must not keep `passwords on` waiting.
+report() {
+    local rc=$1 sent now
+    set +e
+    if (( ${#DRIFT[@]} && rc == 0 )); then
+        alert drift 3600 "SSH settings corrected" "$(printf '%s\n' "${DRIFT[@]}")
+sshd uses the hardened settings again. If you changed authorized_keys or ssh-hardening.conf yourself, this is only a confirmation. Log: sudo journalctl -t $NAME"
+    elif (( rc && rc < 128 && ${#ALERTS[@]} == 0 )); then     # 128+: stopped, e.g. by 'remove'
+        alert failed 72000 "SSH hardening has a problem" "$(printf '%s\n' "${ERRORS[@]:0:4}")
+See: $PMD check"
+    fi
+    (( rc )) || rm -f "$ALERT_STATE-failed"
+    exec 9>&-
+    set -- ${ALERTS[@]+"${ALERTS[@]}"}
+    now=$(date +%s)
+    while (( $# >= 4 )); do
+        sent=$(stat -c %Y "$ALERT_STATE-$1" 2>/dev/null) || sent=0
+        # A time in the future was noted with a wrong clock.
+        if (( sent > now || now - sent >= $2 )) && send_alert "$1" "$3" "$4"; then : >"$ALERT_STATE-$1"; fi
+        shift 4
+    done
+}
+
+# load_notify — read the alert settings. Parsed, never executed: pi can write the file and this runs
+# as root. Returns 1 with NOTIFY_PROBLEM set if alerts are off or a value can't be used.
+load_notify() {
+    local f file="" line key val
+    NOTIFY_URL="" NOTIFY_KIND=ntfy NOTIFY_TOKEN="" NOTIFY_PROBLEM=""
+    for f in "${NOTIFY_FILES[@]}"; do [[ ! -f $f ]] || { file=$f; break; }; done
+    if [[ -z $file ]]; then NOTIFY_PROBLEM="there is no ${NOTIFY_FILES[0]}"; return 1; fi
+    while IFS= read -r line || [[ -n $line ]]; do
+        [[ $line =~ ^[[:space:]]*([A-Z_]+)[[:space:]]*=[[:space:]]*(.*[^[:space:]])[[:space:]]*$ ]] || continue
+        key=${BASH_REMATCH[1]} val=${BASH_REMATCH[2]}
+        [[ $val =~ ^\"(.*)\"$ || $val =~ ^\'(.*)\'$ ]] && val=${BASH_REMATCH[1]}
+        case $key in NOTIFY_URL|NOTIFY_KIND|NOTIFY_TOKEN) printf -v "$key" '%s' "$val" ;; esac
+    done <"$file"
+    if ! [[ $NOTIFY_URL =~ ^https?://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$ ]]; then
+        NOTIFY_PROBLEM="NOTIFY_URL in $file must be an address such as https://ntfy.sh/your-topic"
+    elif ! [[ $NOTIFY_KIND =~ ^(ntfy|webhook)$ ]]; then
+        NOTIFY_PROBLEM="NOTIFY_KIND in $file must be ntfy or webhook"
+    elif ! [[ $NOTIFY_TOKEN =~ ^[A-Za-z0-9._~+/=-]{0,512}$ ]]; then
+        NOTIFY_PROBLEM="NOTIFY_TOKEN in $file has characters a token can't have"
+    fi
+    [[ -z $NOTIFY_PROBLEM ]]
+}
+
+# quoted TEXT — TEXT as a JSON string, which is also how curl's config file quotes.
+quoted() {
+    local t=${1//\\/\\\\}
+    t=${t//\"/\\\"}; t=${t//$'\n'/\\n}; t=${t//$'\t'/ }
+    printf '"%s"' "$(tr -cd ' -~' <<<"$t")"
+}
+
+# send_alert KEY TITLE MESSAGE — up to three tries. curl gets everything on stdin, since any user can
+# read a command line; only the server is logged, because the topic works like a password.
+send_alert() {
+    local title="Firewalla: $2" body header answer="" code="" try server
+    local -a headers
+    if ! load_notify; then
+        [[ $NOTIFY_PROBLEM == "there is no "* ]] || log warning "no alert sent: $NOTIFY_PROBLEM"
+        return 1
+    fi
+    server=$(grep -oE '^https?://[^/]+' <<<"$NOTIFY_URL")
+    if [[ $NOTIFY_KIND == ntfy ]]; then
+        headers=("Title: $title" "Priority: high" "Tags: warning" "Content-Type: text/plain; charset=utf-8")
+        body=$3
+    else
+        headers=("Content-Type: application/json")
+        body="{\"key\":\"ssh_$1\",\"title\":$(quoted "$title"),\"message\":$(quoted "$3"),\"state\":\"firing\",\"source\":\"ssh-hardening.sh\"}"
+    fi
+    [[ -z $NOTIFY_TOKEN ]] || headers+=("Authorization: Bearer $NOTIFY_TOKEN")
+    for try in 1 2 3; do
+        (( try == 1 )) || sleep 5
+        # -q: a ~/.curlrc must not make it follow redirects, which would take the token along.
+        answer=$({
+            printf 'url = %s\n' "$(quoted "$NOTIFY_URL")"
+            for header in "${headers[@]}"; do printf 'header = %s\n' "$(quoted "$header")"; done
+            printf 'data-raw = %s\n' "$(quoted "$body")"
+        } | curl -q -sSg --proto '=http,https' --connect-timeout 10 --max-time 20 -o /dev/null \
+            -w '\nhttp_code=%{http_code}\n' -K - 2>&1) || true
+        code=$(sed -n 's/^http_code=//p' <<<"$answer")
+        case $code in
+            2??) log notice "alert sent to $server: $title"; return 0 ;;
+            408|429) ;;
+            4??) break ;;
+        esac
+    done
+    [[ $code =~ ^[1-9] ]] && code="HTTP $code" || code=${answer%%$'\n'*}
+    log warning "could not send an alert to $server: ${code:-curl failed}"
+    return 1
+}
+
+test_alert() {
+    load_notify || die 3 "alerts are off: $NOTIFY_PROBLEM"
+    send_alert test "test from ssh-hardening.sh" "Alerts about the SSH hardening work." || die 1 "the test alert could not be sent"
+    echo "Test alert sent."
+}
+
+# dropin_drift OLD NEW — names of the directives that differ between two versions of the drop-in.
+dropin_drift() {
+    awk 'NR == FNR { if (!/^#/) old[$1] = $0; next }
+         /^#/ { next }
+         { if (old[$1] != $0) print $1; delete old[$1] }
+         END { for (k in old) if (k != "") print k }' "$1" "$2" | sort | paste -sd, | sed 's/,/, /g'
 }
 
 reload_sshd() {
@@ -410,11 +531,13 @@ enforce() {
 
     ARMED=1
     if ! cmp -s "$WORK/new.conf" "$DROPIN"; then
+        if [[ -f $WORK/dropin ]]; then DRIFT+=("Changed in $DROPIN: $(dropin_drift "$WORK/dropin" "$WORK/new.conf")")
+        else DRIFT+=("$DROPIN was gone"); fi
         : >"$RELOAD_PENDING"
         replace_file "$WORK/new.conf" "$DROPIN" || die 1 "cannot write $DROPIN (disk full?)"
         changed=1
     fi
-    ensure_include && changed=1
+    if ensure_include; then changed=1; DRIFT+=("$SSHD_CONFIG was changed: the hardened settings were no longer read first"); fi
 
     if (( changed )); then
         out=$(sshd -t 2>&1) || die 1 "sshd -t rejected config: $out"   # cleanup rolls back
@@ -446,6 +569,7 @@ StartLimitBurst=10
 
 [Service]
 Type=oneshot
+Environment=SSH_HARDENING_WATCHDOG=1
 # Self-heal: if the /usr/local/sbin copy is gone (overlay reset without reboot),
 # run the persistent post_main.d copy's apply, which reinstalls copy + units.
 ExecStart=/bin/bash -c 'if [ -x $BIN ]; then exec $BIN enforce; else logger -t $NAME -p auth.warning "watchdog copy missing; self-healing via $PMD apply"; exec $PMD apply; fi'
@@ -456,12 +580,13 @@ EOF
 
     cat >"$UNIT_DIR/$NAME.path" <<EOF
 [Unit]
-Description=Watch sshd config and authorized_keys for drift
+Description=Watch sshd config, authorized_keys and our settings for changes
 
 [Path]
 PathChanged=$SSHD_CONFIG
 PathChanged=$DROPIN_DIR
 $(printf 'PathChanged=%s\n' "${AUTH_KEY_FILES[@]}")
+PathChanged=$CONF_FILE
 Unit=$NAME.service
 EOF
 
@@ -661,8 +786,10 @@ passwords_back_on() {
     if sshd -t && reload_sshd; then
         rm -f "$RELOAD_PENDING"
         log crit "pi has no usable key while passwords were off: password login restored"
+        alert passwords 3600 "SSH password login is back on" "pi has no usable key in ${AUTH_KEY_FILES[0]} any more, so password login was turned back on to keep you from being locked out. If you didn't remove your key, find out who did. It is turned off again once a usable key is back."
     else   # RELOAD_PENDING stays: require_pi_key tries again on the next run
         log crit "pi has no usable key and sshd could not be reloaded: password login is STILL OFF; the next run tries again (at once: enforce)"
+        alert passwords 3600 "you may be locked out of SSH" "pi has no usable key in ${AUTH_KEY_FILES[0]} any more, and password login could not be turned back on because sshd could not be reloaded. Every hour it is tried again. Keep any open SSH session open."
     fi
 }
 
@@ -901,8 +1028,9 @@ main() {
     local mode=${1:-apply}
     [[ $mode == -h || $mode == --help ]] && { usage; exit 0; }
     [[ $mode == -V || $mode == --version ]] && { echo "$NAME $VERSION"; exit 0; }
-    [[ $mode =~ ^(apply|enforce|check|preflight|fix-crlf|restore-keys|remove|passwords)$ ]] || { usage >&2; exit 3; }
+    [[ $mode =~ ^(apply|enforce|check|preflight|fix-crlf|restore-keys|remove|passwords|test-alert)$ ]] || { usage >&2; exit 3; }
     (( EUID == 0 )) || exec sudo -n -- /bin/bash "$(readlink -f "$0")" "$mode" "${@:2}"
+    [[ $mode != test-alert ]] || { test_alert; exit 0; }
     load_conf
     readonly PREF_KEX PREF_CIPHERS PREF_MACS PREF_HOSTKEY PREF_PUBKEY ALLOW_RSA_PUBKEYS MIN_RSA_BITS BACKUP_KEEP
     command -v sshd >/dev/null || die 3 "sshd not found"
