@@ -78,7 +78,15 @@ esac
 exit 0
 EOF
     printf '#!%s\necho "$*" >>/run/syslog\n' "$BASH_BIN" >/usr/local/sbin/logger
-    chmod 755 /usr/local/sbin/{systemctl,logger}
+    # Answers with the HTTP code in /run/http-code (200 without it); /run/sent has what it was given.
+    cat >/usr/local/sbin/curl <<EOF
+#!$BASH_BIN
+echo "\$*" >>/run/curl-args
+cat >>/run/sent
+flock -n /run/lock/firewalla-ssh-hardening.lock true || echo LOCKED >>/run/sent
+printf '\nhttp_code=%s\n' "\$(cat /run/http-code 2>/dev/null || echo 200)"
+EOF
+    chmod 755 /usr/local/sbin/{systemctl,logger,curl}
     install -m 755 "$SCRIPT" "$PMD"
     : >"$CALLS"; : >/run/syslog; : >"$OUT"
 }
@@ -395,6 +403,81 @@ t_watchdog() {
     check "remove also stops a queued watchdog run" grep -q '^stop .*hardening.service' "$CALLS"
 }
 
+t_alerts() {
+    local url='url = "https://ntfy.example/secret-topic"'
+    watchdog() { SSH_HARDENING_WATCHDOG=1 run enforce; }
+    alerts() { grep -c '^url' /run/sent 2>/dev/null; }
+    fresh
+    run apply
+    check "units start it as the watchdog" has '^Environment=SSH_HARDENING_WATCHDOG=1' /run/systemd/system/firewalla-ssh-hardening.service
+    check "settings file is watched" has "^PathChanged=$CONF\$" /run/systemd/system/firewalla-ssh-hardening.path
+    rm "$DROPIN"
+    watchdog
+    check "no settings: drift is corrected" [ -f "$DROPIN" ]
+    check_not "no settings: nothing sent" [ -e /run/sent ]
+    check_not "no settings: no complaint" has 'no alert sent' /run/syslog
+
+    printf '# mine\nNOTIFY_URL = "https://ntfy.example/secret-topic"\nNOTIFY_COOLDOWN_HOURS=20\n' >"$CONFDIR/blocklists-notify.conf"
+    watchdog
+    check_not "nothing changed: no alert" [ -e /run/sent ]
+    rm "$DROPIN"
+    run enforce
+    check_not "a run of yours sends none" [ -e /run/sent ]
+    sed -i 's/^Ciphers .*/Ciphers aes128-cbc/; /^MACs/d; $ a X11Forwarding yes' "$DROPIN"
+    watchdog
+    check "drift is corrected" has '^Ciphers chacha20' "$DROPIN"
+    check_eq "one alert" 1 "$(alerts)"
+    check "to the server in huge-blocklists' settings" has "$url" /run/sent
+    check "names what was changed" has "Changed in $DROPIN: Ciphers, MACs, X11Forwarding" /run/sent
+    check_not "sent after the lock was released" has LOCKED /run/sent
+    check_not "topic not in the log" has secret-topic /run/syslog
+    check_not "nor on the command line" has secret-topic /run/curl-args
+    rm "$DROPIN"; watchdog
+    check_eq "not again within the hour" 1 "$(alerts)"
+    touch -d '2 hours ago' /run/firewalla-ssh-hardening.alerted-drift
+    sed -i 1d "$CFG"; watchdog
+    check_eq "but after it" 2 "$(alerts)"
+    check "sshd_config overwritten: said so" has "$CFG was changed" /run/sent
+
+    # The safety valve.
+    fresh
+    echo 'NOTIFY_URL=https://ntfy.example/secret-topic' >"$CONFDIR/ssh-hardening-notify.conf"
+    run apply; run passwords off --yes
+    : >"$AK"; watchdog
+    check "passwords are back on" eff "passwordauthentication yes"
+    check_eq "one alert, not a second one for the failed run" 1 "$(alerts)"
+    check "which says so" has 'Title: Firewalla: SSH password login is back on' /run/sent
+    watchdog
+    check_eq "a missing key after that: reported once more" 2 "$(alerts)"
+    check "as a problem" has 'SSH hardening has a problem' /run/sent
+    watchdog
+    check_eq "and not every hour" 2 "$(alerts)"
+    install -m 600 "$KEYS/ed1.pub" "$AK"; watchdog
+    check_not "forgotten when all is well" [ -e /run/firewalla-ssh-hardening.alerted-failed ]
+
+    # Sending fails.
+    fresh
+    echo 'NOTIFY_URL=https://ntfy.example/secret-topic' >"$CONFDIR/ssh-hardening-notify.conf"
+    run apply; rm "$DROPIN"; echo 403 >/run/http-code
+    check_eq "a refused alert doesn't fail the run" 0 "$(SSH_HARDENING_WATCHDOG=1 rc_of enforce)"
+    check "but is logged" has 'could not send an alert to https://ntfy.example: HTTP 403' /run/syslog
+    rm /run/http-code "$DROPIN"; watchdog
+    check_eq "and the next one goes out" 2 "$(alerts)"
+    : >/run/stub.term-on-reload; rm "$DROPIN" /run/firewalla-ssh-hardening.alerted-drift; watchdog
+    check_eq "a run that is stopped (remove) sends none" 2 "$(alerts)"
+
+    check_eq "test-alert" 0 "$(rc_of test-alert)"
+    check "is sent" has 'test from ssh-hardening.sh' /run/sent
+    # shellcheck disable=SC2016  # the point is that it is not expanded
+    echo 'NOTIFY_URL=$(touch /run/evil)' >"$CONFDIR/ssh-hardening-notify.conf"
+    check_eq "test-alert with a bad address" 3 "$(rc_of test-alert)"
+    check_not "which is never executed" [ -e /run/evil ]
+    printf 'NOTIFY_URL=https://hook.example/x\nNOTIFY_KIND=webhook\nNOTIFY_TOKEN=abc.def\n' >"$CONFDIR/ssh-hardening-notify.conf"
+    run test-alert
+    check "webhook JSON" has '"{\\"key\\":\\"ssh_test\\",\\"title\\":' /run/sent
+    check "token" has 'Authorization: Bearer abc.def' /run/sent
+}
+
 t_privsep_dir() {
     fresh; rm -rf /run/sshd
     check_eq "works before ssh.service created /run/sshd" 0 "$(rc_of apply)"
@@ -427,7 +510,7 @@ t_installers() {
 }
 
 for t in ${TESTS:-t_baseline t_lost_reload t_signal_rollback t_disk_full t_bad_conf t_key_gate t_valve_retry t_host_keys t_unusable_keys t_other_config t_pq_keys \
-         t_passwords_state t_snapshot t_backups t_watchdog t_privsep_dir t_installers}; do
+         t_passwords_state t_snapshot t_backups t_watchdog t_alerts t_privsep_dir t_installers}; do
     echo "${t#t_}"
     "$t"
 done

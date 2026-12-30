@@ -8,6 +8,7 @@
 - [CRLF line endings and backups](#crlf-line-endings-and-backups)
 - [Uninstall and restoring originals](#uninstall-and-restoring-originals)
 - [Watchdog](#watchdog)
+- [Alerts](#alerts)
 - [Interrupted runs](#interrupted-runs)
 - [Modes and exit codes](#modes-and-exit-codes)
 - [Verify from a client](#verify-from-a-client)
@@ -20,6 +21,7 @@
 |---|---|---|
 | `~/.firewalla/config/post_main.d/ssh-hardening.sh` | persistent | Run by Firewalla on every boot. `install.sh` copies it here, overwriting any earlier copy |
 | `~/.firewalla/config/ssh-hardening.conf` | persistent | **Your overrides** (optional). See [Changing settings](#changing-settings) |
+| `~/.firewalla/config/ssh-hardening-notify.conf` | persistent | Where [alerts](#alerts) go (optional) |
 | `~/.firewalla/config/ssh-hardening.passwords` | persistent | Saved `passwords off` setting |
 | `~/.ssh/authorized_keys.orig-ssh-hardening` | persistent | **Pristine copy**, taken the first time the script runs (`apply` or `fix-crlf`). Never overwritten or rotated. `uninstall.sh` restores it |
 | `~/.ssh/authorized_keys.bak-*` | persistent | Rotated backups (newest `BACKUP_KEEP` kept) |
@@ -145,7 +147,7 @@ The `post_main.d` script is renamed to `ssh-hardening.sh.disabled` first, so a r
    - The current file is saved as a rotated `.bak-*` first, so keys added since install can be recovered.
    - Once restored, the `.orig` copy is deleted.
    - An original without any keys is never restored over a file that has some.
-3. **Persistent state:** deletes the `passwords` setting and the `post_main.d` script, so nothing re-applies at boot. Your `ssh-hardening.conf` and the `.bak-*` backups are left in place. Delete them yourself if you don't need them.
+3. **Persistent state:** deletes the `passwords` setting and the `post_main.d` script, so nothing re-applies at boot. Your `ssh-hardening.conf`, `ssh-hardening-notify.conf` and the `.bak-*` backups are left in place. Delete them yourself if you don't need them.
 
 **Installed before pristine copies existed?** The first run of the new version snapshots `authorized_keys` **as it is at that moment**. If you already have an earlier hand-made backup that is the real original, seed the snapshot with it **before** updating:
 ```bash
@@ -154,7 +156,7 @@ cp -p ~/.ssh/authorized_keys.bak-<date> ~/.ssh/authorized_keys.orig-ssh-hardenin
 
 ## Watchdog
 
-- `firewalla-ssh-hardening.path` fires when `sshd_config`, `sshd_config.d/` or either `authorized_keys` file changes.
+- `firewalla-ssh-hardening.path` fires when `sshd_config`, `sshd_config.d/`, either `authorized_keys` file or `ssh-hardening.conf` changes.
 - `firewalla-ssh-hardening.timer` fires 5 minutes after boot, then hourly.
 - Both run `enforce`. It is idempotent: sshd is reloaded only when something actually changed.
 - **Survives Firewalla updates:** the units live in `/run` and the watchdog's copy in `/usr/local/sbin`, and both are recreated by `post_main.d` → `apply` on **every boot**.
@@ -162,7 +164,28 @@ cp -p ~/.ssh/authorized_keys.bak-<date> ~/.ssh/authorized_keys.orig-ssh-hardenin
 - **Boot without a key:** nothing is hardened, but the watchdog is installed and hardens as soon as `pi` has a login key.
 - **Revival:** systemd stops a `.path` unit after more than 10 triggers in a minute. The next hourly run starts it again.
 - **Health check:** `check` reports whether `.path` and `.timer` are active and whether the watchdog's copy matches the `post_main.d` copy. If not, it prints the fix and exits **6**.
-- Changes to `ssh-hardening.conf` are **not** watched. Run `enforce` after editing it, or wait for the next timer run.
+- Changes to `ssh-hardening.conf` are applied by themselves. Run `check` afterwards to see if a value was refused.
+
+## Alerts
+
+The watchdog corrects things quietly, so without alerts you only find out from the log. Create `~/.firewalla/config/ssh-hardening-notify.conf` with an [ntfy](https://ntfy.sh/) topic, which works like a password:
+```bash
+echo 'NOTIFY_URL=https://ntfy.sh/your-topic' > ~/.firewalla/config/ssh-hardening-notify.conf
+chmod 600 ~/.firewalla/config/ssh-hardening-notify.conf
+~/.firewalla/config/post_main.d/ssh-hardening.sh test-alert
+```
+If you already have alerts in [firewalla-huge-blocklists](https://github.com/upmcplanetracker/firewalla-huge-blocklists), its `blocklists-notify.conf` is used and there is nothing to set up. `NOTIFY_KIND=webhook` sends JSON instead, and `NOTIFY_TOKEN` is sent as `Authorization: Bearer ...`.
+
+| Alert | Sent when | At most every |
+|---|---|---|
+| SSH settings corrected | Something changed `sshd_config` or the drop-in, and the watchdog put it right. Names the settings. You also get it after changing `ssh-hardening.conf`, or adding a key that changes the policy (such as a first RSA key) | hour |
+| SSH password login is back on | The [safety valve](#password-login): passwords were off and `pi`'s last usable key is gone | hour |
+| you may be locked out of SSH | The same, but sshd could not be reloaded | hour |
+| SSH hardening has a problem | The watchdog's run failed: no usable key, a refused setting, another config that wins, a full disk | 20 hours |
+
+- Only the watchdog sends alerts, not the commands you run yourself and not the run at boot.
+- The topic is never written to the log. Redirects are not followed.
+- An alert that can't be sent is logged and changes nothing about the hardening.
 
 ## Interrupted runs
 
@@ -175,7 +198,7 @@ Every file is replaced by writing a complete temp file and renaming it, so a ful
 ## Modes and exit codes
 
 ```
-ssh-hardening.sh [apply|enforce|check|preflight|fix-crlf|restore-keys [--yes]|remove|passwords on|off|status [--yes]|-V|-h]
+ssh-hardening.sh [apply|enforce|check|preflight|fix-crlf|restore-keys [--yes]|remove|passwords on|off|status [--yes]|test-alert|-V|-h]
 ```
 | Mode | Effect |
 |---|---|
@@ -187,6 +210,7 @@ ssh-hardening.sh [apply|enforce|check|preflight|fix-crlf|restore-keys [--yes]|re
 | `restore-keys [--yes]` | Puts back `authorized_keys.orig-ssh-hardening`. Shows lines added and removed, asks first, and saves the current file as a rotated backup |
 | `passwords on\|off\|status [--yes]` | Toggle password login (see [Password login](#password-login)) |
 | `remove` | Removes the drop-in, the watchdog and (if the script added it) the Include line, then reloads sshd, for this boot only. `uninstall.sh` makes it permanent |
+| `test-alert` | Sends a test [alert](#alerts) |
 | `-V` | Prints the version. `check` shows it too |
 
 | Exit | Meaning |
