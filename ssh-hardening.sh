@@ -8,7 +8,7 @@
 # units (/run, no persistent footprint) that re-enforce whenever sshd_config,
 # the drop-in dir, or authorized_keys change, plus hourly.
 #
-# Usage: ssh-hardening.sh [apply|enforce|check|preflight|fix-crlf|restore-keys [--yes]|remove|passwords on|off|status [--yes]|-h]
+# Usage: ssh-hardening.sh [apply|enforce|check|preflight|fix-crlf|restore-keys [--yes]|remove|passwords on|off|status [--yes]|-V|-h]
 #   apply      (default) enforce + install watchdog units     <- post_main.d
 #   enforce    fix drift, validate, reload, verify            <- watchdog
 #   check      read-only; exit 0 iff effective config matches policy
@@ -22,6 +22,7 @@
 #   passwords  on|off|status: toggle password SSH login (persists across reboot).
 #              'off' needs a pi key + typed confirmation (or --yes). Auto-reverts
 #              to 'on' if pi's last usable key disappears.
+#   -V         print the version of this script
 #
 # Exit: 0 ok | 1 sshd -t failed (rolled back) | 2 effective config != policy
 #       3 usage/env, or a bad ssh-hardening.conf value (hardening applied with that key's default)
@@ -33,6 +34,7 @@ umask 022
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 readonly NAME=firewalla-ssh-hardening
+readonly VERSION=1.1.3                          # same as the release tag
 readonly SSHD_CONFIG=/etc/ssh/sshd_config
 readonly DROPIN_DIR=/etc/ssh/sshd_config.d
 readonly DROPIN=$DROPIN_DIR/00-$NAME.conf       # 00- so no other drop-in sorts ahead (first match wins)
@@ -295,12 +297,12 @@ build_dropin() {
     if (( allow_rsa && RSA_SAFE && req_rsa )); then
         printf 'RequiredRSASize %s\n' "$MIN_RSA_BITS"
     fi
-    # DHEat mitigation: cap unauthenticated connections (PerSource* needs OpenSSH 9.8+)
     if passwords_disabled; then
         printf 'PasswordAuthentication no\n'
         if probe KbdInteractiveAuthentication=no; then printf 'KbdInteractiveAuthentication no\n'
         else printf 'ChallengeResponseAuthentication no\n'; fi
     fi
+    # DHEat mitigation: cap unauthenticated connections (PerSource* needs OpenSSH 9.8+ or a backport)
     printf 'MaxStartups 10:30:60\n'
     if probe PerSourceMaxStartups=3 && probe PerSourceNetBlockSize=32:128; then
         printf 'PerSourceMaxStartups 3\nPerSourceNetBlockSize 32:128\n'
@@ -424,7 +426,6 @@ enforce() {
     verify || die 2 "effective sshd config does not match policy"
 }
 
-# install_watchdog — runtime units re-enforce on file change and hourly (gone on reboot; reinstalled by post_main.d).
 # install_bin — refresh the root-owned copy the watchdog runs. Must happen BEFORE enforce:
 # enforce's writes trigger the .path unit, and a stale (older) copy would regenerate
 # the old policy over the new one during upgrades.
@@ -433,6 +434,7 @@ install_bin() {
     mv -f "$BIN.tmp" "$BIN"
 }
 
+# install_watchdog — runtime units re-enforce on file change and hourly (gone on reboot; reinstalled by post_main.d).
 install_watchdog() {
     install -d "$UNIT_DIR"
 
@@ -530,7 +532,7 @@ watchdog_health() {
 check() {
     if verify; then
         if (( CONF_LOADED )); then echo "config: $CONF_LOADED override(s) from $CONF_FILE"; fi
-        echo "PASS"; sshd -T | grep -iE '^(kexalgorithms|ciphers|macs|hostkeyalgorithms|pubkeyacceptedalgorithms|requiredrsasize|maxstartups|persource|passwordauthentication)'
+        echo "PASS ($NAME $VERSION)"; sshd -T | grep -iE '^(kexalgorithms|ciphers|macs|hostkeyalgorithms|pubkeyacceptedalgorithms|requiredrsasize|maxstartups|persource|passwordauthentication)'
         watchdog_health || { log warning "policy OK but watchdog not healthy"; exit 6; }
     else
         echo "FAIL (sudo journalctl -t $NAME -b)"; watchdog_health || true; exit 2
@@ -898,6 +900,7 @@ usage() { awk '/^# Usage:/{p=1} p&&!/^#/{exit} p{sub(/^# ?/,""); print}' "$0"; }
 main() {
     local mode=${1:-apply}
     [[ $mode == -h || $mode == --help ]] && { usage; exit 0; }
+    [[ $mode == -V || $mode == --version ]] && { echo "$NAME $VERSION"; exit 0; }
     [[ $mode =~ ^(apply|enforce|check|preflight|fix-crlf|restore-keys|remove|passwords)$ ]] || { usage >&2; exit 3; }
     (( EUID == 0 )) || exec sudo -n -- /bin/bash "$(readlink -f "$0")" "$mode" "${@:2}"
     load_conf

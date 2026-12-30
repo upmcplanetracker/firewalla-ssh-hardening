@@ -58,8 +58,8 @@ The adjustable settings are listed in the `USER SETTINGS` block at the top of `s
 | Setting | Default | Meaning |
 |---|---|---|
 | `ALLOW_RSA_PUBKEYS` | `auto` | `auto` as described above. `yes` always allows RSA (any size on OpenSSH < 9.1). `no` never allows RSA, but is ignored unless `pi` has an ED25519 or ML-DSA key |
-| `MIN_RSA_BITS` | `3072` | `RequiredRSASize` (9.1+) and preflight's `WEAK` threshold. Must be ≥ 2048 |
-| `BACKUP_KEEP` | `7` | Number of `authorized_keys.bak-*` backups kept. Must be ≥ 1 |
+| `MIN_RSA_BITS` | `3072` | `RequiredRSASize` (9.1+) and preflight's `WEAK` threshold. 2048 to 16384 |
+| `BACKUP_KEEP` | `7` | Number of `authorized_keys.bak-*` backups kept. 1 to 9999 |
 | `PREF_KEX`, `PREF_CIPHERS`, `PREF_MACS`, `PREF_HOSTKEY`, `PREF_PUBKEY` | see Policy | Algorithm lists in preference order. Unsupported entries are dropped automatically |
 
 **Option 1 (recommended): an override file.** It survives `git pull`, `./install.sh`, reboots and firmware updates.
@@ -175,7 +175,7 @@ Every file is replaced by writing a complete temp file and renaming it, so a ful
 ## Modes and exit codes
 
 ```
-ssh-hardening.sh [apply|enforce|check|preflight|fix-crlf|restore-keys [--yes]|remove|passwords on|off|status [--yes]|-h]
+ssh-hardening.sh [apply|enforce|check|preflight|fix-crlf|restore-keys [--yes]|remove|passwords on|off|status [--yes]|-V|-h]
 ```
 | Mode | Effect |
 |---|---|
@@ -187,6 +187,7 @@ ssh-hardening.sh [apply|enforce|check|preflight|fix-crlf|restore-keys [--yes]|re
 | `restore-keys [--yes]` | Puts back `authorized_keys.orig-ssh-hardening`. Shows lines added and removed, asks first, and saves the current file as a rotated backup |
 | `passwords on\|off\|status [--yes]` | Toggle password login (see [Password login](#password-login)) |
 | `remove` | Removes the drop-in, the watchdog and (if the script added it) the Include line, then reloads sshd, for this boot only. `uninstall.sh` makes it permanent |
+| `-V` | Prints the version. `check` shows it too |
 
 | Exit | Meaning |
 |---|---|

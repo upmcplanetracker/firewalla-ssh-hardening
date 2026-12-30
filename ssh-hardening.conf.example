@@ -28,7 +28,7 @@
 # Minimum RSA key size: RequiredRSASize (OpenSSH 9.1+) and preflight's WEAK flag. 2048-16384.
 #MIN_RSA_BITS=3072
 
-# authorized_keys.bak-* backups kept by fix-crlf / restore-keys. >= 1.
+# authorized_keys.bak-* backups kept by fix-crlf / restore-keys. 1-9999.
 #BACKUP_KEEP=7
 
 # Algorithm lists, space- or comma-separated, in preference order. Entries the
