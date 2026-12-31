@@ -44,6 +44,7 @@ OUT=$KEYS/out
 CALLS=/run/systemctl.calls
 for k in ed1 ed2 ed3; do ssh-keygen -q -t ed25519 -N '' -C "comment-$k" -f "$KEYS/$k"; done
 ssh-keygen -q -t rsa -b 3072 -N '' -C rsa -f "$KEYS/rsa"
+for k in 256 384; do ssh-keygen -q -t ecdsa -b $k -N '' -C "comment-p$k" -f "$KEYS/p$k"; done
 ssh-keygen -q -t rsa -b 3072 -N '' -f "$KEYS/host_rsa"
 ssh-keygen -q -t ed25519 -N '' -f "$KEYS/host_ed"
 trap 'rm -rf "$KEYS"' EXIT
@@ -78,12 +79,13 @@ esac
 exit 0
 EOF
     printf '#!%s\necho "$*" >>/run/syslog\n' "$BASH_BIN" >/usr/local/sbin/logger
-    # Answers with the HTTP code in /run/http-code (200 without it); /run/sent has what it was given.
+    # Answers with /run/http-body and the HTTP code in /run/http-code (200 without it); /run/sent has what it was given.
     cat >/usr/local/sbin/curl <<EOF
 #!$BASH_BIN
 echo "\$*" >>/run/curl-args
 cat >>/run/sent
 flock -n /run/lock/firewalla-ssh-hardening.lock true || echo LOCKED >>/run/sent
+cat /run/http-body 2>/dev/null
 printf '\nhttp_code=%s\n' "\$(cat /run/http-code 2>/dev/null || echo 200)"
 EOF
     chmod 755 /usr/local/sbin/{systemctl,logger,curl}
@@ -478,6 +480,124 @@ t_alerts() {
     check "token" has 'Authorization: Bearer abc.def' /run/sent
 }
 
+# NIST mode: no ED25519, P-256 or plain X25519.
+NIST=$CONFDIR/ssh-hardening.nist
+HK=$CONFDIR/ssh-hardening_host_ecdsa384_key
+t_nist_keys() {
+    fresh; install -m 600 "$KEYS/p384.pub" "$AK"
+    check_eq "P-384 key alone passes the key gate" 0 "$(rc_of apply)"
+    check "and is accepted next to ED25519" has '^PubkeyAcceptedAlgorithms ssh-ed25519,.*ecdsa-sha2-nistp384' "$DROPIN"
+    check_not "NIST mode is off by default: no HostKey" has '^HostKey ' "$DROPIN"
+    fresh; install -m 600 "$KEYS/p256.pub" "$AK"
+    check_eq "P-256 key alone does not" 4 "$(rc_of apply)"
+}
+
+t_nist_mode() {
+    fresh; run apply; cp "$DROPIN" "$KEYS/normal"
+    check_eq "only an ED25519 key: refused" 4 "$(rc_of nist on --yes)"
+    check_not "and not remembered" [ -e "$NIST" ]
+    check "nothing changed" cmp -s "$DROPIN" "$KEYS/normal"
+    install -m 600 "$KEYS/p256.pub" "$AK"; cat "$KEYS/ed1.pub" >>"$AK"
+    check_eq "P-256 doesn't count either" 4 "$(rc_of nist on --yes)"
+
+    cat "$KEYS/p384.pub" >>"$AK"; run enforce
+    check_eq "no terminal, no --yes: refused" 5 "$(rc_of nist on)"
+    check_not "nothing remembered" [ -e "$NIST" ]
+    check_eq "with a P-384 key: on" 0 "$(rc_of nist on --yes)"
+    check "names the keys that stop working" has 'comment-ed1' "$OUT"
+    check_not "but not the one that works" grep -q 'comment-p384' "$OUT"
+    check "warns if the box is old" [ -n "$(grep 'has old software' "$OUT" || ssh -Q key-sig | grep mldsa)" ]
+    check "says that clients will refuse the new host key" has 'ssh-keygen -R' "$OUT"
+    local k
+    for k in kexalgorithms hostkeyalgorithms pubkeyacceptedalgorithms; do
+        check_not "$k: nothing deprecated" grep -qE ' (.*,)?(curve25519|ssh-ed25519|sk-ssh-ed25519|[a-z0-9-]*nistp256)' <(sshd -T | grep "^$k ")
+        check "$k: has P-384" grep -q nistp384 <(sshd -T | grep "^$k ")
+    done
+    check "post-quantum key exchange stays first" grep -qE '^kexalgorithms (mlkem|sntrup)' <(sshd -T)
+    check "the new host key is used" eff "hostkey $HK"
+    check "and private" [ "$(stat -c '%a %u' "$HK")" = "600 0" ]
+    check_eq "check passes" 0 "$(rc_of check)"
+    check "and says so" has '^NIST mode: on' "$OUT"
+    run preflight
+    check "preflight: old key is refused" grep -qE '^BLOCK +ED25519-' "$OUT"
+    check "preflight: new key is OK" grep -qE '^OK +ECDSA-384' "$OUT"
+
+    # As after a reboot: /etc and /run are stock again.
+    cp "$HK" "$KEYS/hk"
+    rm -f "$DROPIN" /run/firewalla-ssh-hardening.*; sed -i 1d "$CFG"
+    check_eq "reboot: applied again" 0 "$(rc_of apply)"
+    check "still NIST mode" has '^KexAlgorithms .*nistp384' "$DROPIN"
+    check "with the same host key" cmp -s "$HK" "$KEYS/hk"
+    : >"$CALLS"; run enforce
+    check_eq "stable: no reload without a change" 0 "$(reloads)"
+    echo 'PREF_KEX="curve25519-sha256"' >"$CONF"; run enforce
+    check_not "ssh-hardening.conf can't bring old ones back" has curve25519-sha256 <(sed 's/sntrup761x25519[^,]*//g' "$DROPIN")
+    rm "$CONF"
+
+    # Cut short by a power loss.
+    : >"$HK"; run apply
+    check "damaged host key is replaced" ssh-keygen -y -P '' -f "$HK"
+    check_eq "and check passes" 0 "$(rc_of check)"
+
+    check_eq "off" 0 "$(rc_of nist off)"
+    run enforce
+    check "back to the normal policy" cmp -s <(grep -v '^Pubkey' "$DROPIN") <(grep -v '^Pubkey' "$KEYS/normal")
+    check_not "not remembered" [ -e "$NIST" ]
+}
+
+t_nist_lockout() {
+    fresh; echo 'NOTIFY_URL=https://ntfy.example/t' >"$CONFDIR/ssh-hardening-notify.conf"
+    cat "$KEYS/p384.pub" >>"$AK"; run apply; run nist on --yes; run passwords off --yes
+    install -m 600 "$KEYS/ed1.pub" "$AK"
+    SSH_HARDENING_WATCHDOG=1 run enforce
+    check "last new key gone: ED25519 works again" has '^PubkeyAcceptedAlgorithms ssh-ed25519' "$DROPIN"
+    check "passwords stay off, since a key works" eff "passwordauthentication no"
+    check "there is an alert" has 'NIST mode for SSH is paused' /run/sent
+    run check
+    check "check says it is paused" has PAUSED "$OUT"
+    cat "$KEYS/p384.pub" >>"$AK"; run enforce
+    check_not "new key back: ED25519 off again" has 'ssh-ed25519,\|ssh-ed25519$' "$DROPIN"
+    : >"$AK"
+    check_eq "no key at all: exit 4" 4 "$(rc_of enforce)"
+    check "and password login is back" eff "passwordauthentication yes"
+
+    fresh; cat "$KEYS/p384.pub" >>"$AK"; run apply
+    : >/run/stub.fail-reload
+    check_not "failing reload: 'on' is an error" run nist on --yes
+    check_not "and not remembered" [ -e "$NIST" ]
+    rm /run/stub.fail-reload; run enforce
+    check "ED25519 still works" has '^PubkeyAcceptedAlgorithms ssh-ed25519' "$DROPIN"
+
+    fresh; cat "$KEYS/p384.pub" >>"$AK"; run apply; echo '# older' >>/usr/local/sbin/firewalla-ssh-hardening
+    check_eq "outdated watchdog copy would undo it: refused" 3 "$(rc_of nist on --yes)"
+
+    fresh; cat "$KEYS/rsa.pub" >>"$AK"; run apply
+    check_eq "an RSA-3072 key is enough" 0 "$(rc_of nist on --yes)"
+    check "and is accepted" has '^PubkeyAcceptedAlgorithms .*rsa-sha2-512' "$DROPIN"
+}
+
+t_nist_check() {
+    fresh; run apply; cp "$DROPIN" "$KEYS/before"
+    check_eq "normal policy: exit 2" 2 "$(rc_of nist check)"
+    check "names the old login key" grep -qE '^OLD +Your key +ED25519-256' "$OUT"
+    check "and the old key exchange" grep -qE '^OLD +Key exchange .*curve25519-sha256' "$OUT"
+    check "no answer from GitHub: said so" has 'Could not ask GitHub' "$OUT"
+    check "read-only" cmp -s "$DROPIN" "$KEYS/before"
+    cat "$KEYS/p384.pub" >>"$AK"; run nist on --yes
+    check_eq "NIST mode: exit 0" 0 "$(rc_of nist check)"
+    check "old key is refused, not a problem" grep -qE '^REFUSED +Your key +ED25519' "$OUT"
+    printf 'readonly NIST_DATE=2099-01-01\ntouch /run/evil\n' >/run/http-body
+    check_eq "newer rules on GitHub: exit 2" 2 "$(rc_of nist check)"
+    check "says so" has 'OUTDATED.*2099-01-01' "$OUT"
+    check_not "what GitHub sends is never executed" [ -e /run/evil ]
+    check_eq "--offline doesn't ask" 0 "$(rc_of nist check --offline)"
+    grep '^readonly NIST_DATE=' "$SCRIPT" >/run/http-body
+    check_eq "same rules: exit 0" 0 "$(rc_of nist check)"
+    check "says so" has 'the newest this project has' "$OUT"
+    check_eq "unknown argument" 3 "$(rc_of nist maybe)"
+    check_eq "misspelled confirmation" 3 "$(rc_of nist on --yess)"
+}
+
 t_privsep_dir() {
     fresh; rm -rf /run/sshd
     check_eq "works before ssh.service created /run/sshd" 0 "$(rc_of apply)"
@@ -500,17 +620,18 @@ t_installers() {
     rm -f /home/pi/.filler
     check "interrupted update keeps the previous hook" cmp -s "$PMD" "$KEYS/good"
 
-    cat "$KEYS/ed2.pub" >>"$AK"
+    cat "$KEYS/ed2.pub" >>"$AK"; : >"$NIST"; : >"$HK"
     bash $d/uninstall.sh </dev/null >"$OUT" 2>&1   # no terminal, no --yes: stops at the key question
     check_not "uninstall cut short: nothing left for the next boot to run" [ -e "$PMD" ]
     bash $d/uninstall.sh --yes </dev/null >"$OUT" 2>&1
     check_eq "uninstall can be repeated and finishes" 0 $?
+    check_eq "NIST state and host key are gone" "" "$(ls "$NIST" "$HK" 2>/dev/null)"
     check_not "original keys restored" has comment-ed2 "$AK"
     check_eq "post_main.d is empty" "" "$(ls -A "$CONFDIR/post_main.d")"
 }
 
 for t in ${TESTS:-t_baseline t_lost_reload t_signal_rollback t_disk_full t_bad_conf t_key_gate t_valve_retry t_host_keys t_unusable_keys t_other_config t_pq_keys \
-         t_passwords_state t_snapshot t_backups t_watchdog t_alerts t_privsep_dir t_installers}; do
+         t_passwords_state t_snapshot t_backups t_watchdog t_alerts t_nist_keys t_nist_mode t_nist_lockout t_nist_check t_privsep_dir t_installers}; do
     echo "${t#t_}"
     "$t"
 done

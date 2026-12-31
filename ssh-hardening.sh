@@ -8,7 +8,7 @@
 # units (/run, no persistent footprint) that re-enforce whenever sshd_config,
 # the drop-in dir, authorized_keys or ssh-hardening.conf change, plus hourly.
 #
-# Usage: ssh-hardening.sh [apply|enforce|check|preflight|fix-crlf|restore-keys [--yes]|remove|passwords on|off|status [--yes]|test-alert|-V|-h]
+# Usage: ssh-hardening.sh [apply|enforce|check|preflight|fix-crlf|restore-keys [--yes]|remove|passwords on|off|status [--yes]|nist check|on|off [--yes]|test-alert|-V|-h]
 #   apply      (default) enforce + install watchdog units     <- post_main.d
 #   enforce    fix drift, validate, reload, verify            <- watchdog
 #   check      read-only; exit 0 iff effective config matches policy
@@ -22,10 +22,14 @@
 #   passwords  on|off|status: toggle password SSH login (persists across reboot).
 #              'off' needs a pi key + typed confirmation (or --yes). Auto-reverts
 #              to 'on' if pi's last usable key disappears.
+#   nist       check: read-only; compare this box with NIST's newest schedule, and ask GitHub whether
+#              this script's copy of it is still current (--offline: don't). Exit 0 iff nothing
+#              deprecated is in use. on|off: enforce it (persists across reboot): no ED25519 or
+#              P-256. 'on' needs a P-384, P-521, ML-DSA or RSA key + typed confirmation (or --yes)
 #   test-alert send a test alert (settings: ssh-hardening-notify.conf, see CONFIGURATION.md)
 #   -V         print the version of this script
 #
-# Exit: 0 ok | 1 sshd -t failed (rolled back) | 2 effective config != policy
+# Exit: 0 ok | 1 sshd -t failed (rolled back) | 2 effective config != policy, or 'nist check' found something
 #       3 usage/env, or a bad ssh-hardening.conf value (hardening applied with that key's default)
 #       4 key gate: no policy-compatible key for pi | 5 aborted by user
 #       6 check: policy OK but watchdog not running / outdated (fix: apply)
@@ -35,7 +39,7 @@ umask 022
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 readonly NAME=firewalla-ssh-hardening
-readonly VERSION=1.2.0                          # same as the release tag
+readonly VERSION=1.3.0                          # same as the release tag
 readonly SSHD_CONFIG=/etc/ssh/sshd_config
 readonly DROPIN_DIR=/etc/ssh/sshd_config.d
 readonly DROPIN=$DROPIN_DIR/00-$NAME.conf       # 00- so no other drop-in sorts ahead (first match wins)
@@ -51,6 +55,20 @@ readonly ORIG_SUFFIX=.orig-ssh-hardening              # pristine snapshot; never
 readonly AUTH_KEY_FILES=(/home/pi/.ssh/authorized_keys /root/.ssh/authorized_keys)
 readonly HOST_RSA_PUB=/etc/ssh/ssh_host_rsa_key.pub
 readonly PW_STATE=/home/pi/.firewalla/config/ssh-hardening.passwords   # persistent; 'off' or absent
+
+# NIST mode. NIST_DATE is the date of the schedule the lists below follow
+# (https://csrc.nist.gov/projects/crypto-transitions); `nist check` compares it with the one on GitHub.
+readonly NIST_DATE=2026-12-30
+readonly NIST_STATE=/home/pi/.firewalla/config/ssh-hardening.nist                  # persistent; 'on' or absent
+# Persistent, because /etc is reset on reboot and a new host key each time would alarm every client.
+readonly NIST_HOSTKEY=/home/pi/.firewalla/config/ssh-hardening_host_ecdsa384_key
+readonly UPSTREAM=https://raw.githubusercontent.com/upmcplanetracker/firewalla-ssh-hardening/main/ssh-hardening.sh
+# sntrup761 is not a NIST algorithm, but it is the only post-quantum key exchange before OpenSSH 9.9.
+readonly NIST_KEX=(mlkem768x25519-sha256 sntrup761x25519-sha512 sntrup761x25519-sha512@openssh.com
+    ecdh-sha2-nistp384 ecdh-sha2-nistp521 diffie-hellman-group16-sha512 diffie-hellman-group18-sha512)
+readonly NIST_HOSTKEY_ALGS=(ssh-mldsa87-p384 ssh-mldsa44-ed25519 ecdsa-sha2-nistp384 rsa-sha2-512 rsa-sha2-256)
+readonly NIST_PUBKEY=(ssh-mldsa87-p384 ssh-mldsa44-ed25519 ecdsa-sha2-nistp384 ecdsa-sha2-nistp521
+    sk-ecdsa-sha2-nistp384@openssh.com rsa-sha2-512 rsa-sha2-256)
 
 readonly CONF_FILE=/home/pi/.firewalla/config/ssh-hardening.conf   # optional user overrides
 # Alert settings: the first of these that exists. The second is firewalla-huge-blocklists' (same format).
@@ -88,15 +106,16 @@ PREF_CIPHERS=(chacha20-poly1305@openssh.com aes256-gcm@openssh.com aes128-gcm@op
     aes256-ctr aes192-ctr aes128-ctr)
 PREF_MACS=(hmac-sha2-256-etm@openssh.com hmac-sha2-512-etm@openssh.com umac-128-etm@openssh.com)
 PREF_HOSTKEY=(ssh-ed25519 ssh-mldsa44-ed25519 rsa-sha2-512 rsa-sha2-256)
-PREF_PUBKEY=(ssh-ed25519 ssh-mldsa44-ed25519 sk-ssh-ed25519@openssh.com rsa-sha2-512 rsa-sha2-256)
+PREF_PUBKEY=(ssh-ed25519 ssh-mldsa44-ed25519 sk-ssh-ed25519@openssh.com ecdsa-sha2-nistp384 ecdsa-sha2-nistp521
+    rsa-sha2-512 rsa-sha2-256)
 
 # RSA user keys in PubkeyAcceptedAlgorithms:
 #   auto  allow RSA if sshd can enforce MIN_RSA_BITS (RequiredRSASize, OpenSSH
-#         9.1+) or if an RSA user key is present; otherwise ED25519-only.
+#         9.1+) or if an RSA user key is present; otherwise no RSA.
 #         Re-evaluated whenever authorized_keys changes, so adding an RSA key
 #         re-enables RSA automatically.
 #   yes   always allow RSA (any size if sshd < 9.1).
-#   no    never allow RSA. Ignored (treated as auto) unless pi has an ED25519 or ML-DSA key.
+#   no    never allow RSA. Ignored (treated as auto) unless pi has a key of another accepted type.
 ALLOW_RSA_PUBKEYS=auto
 MIN_RSA_BITS=3072      # RequiredRSASize when supported; also the preflight WEAK threshold
 BACKUP_KEEP=7          # authorized_keys.bak-* backups kept by fix-crlf / restore-keys (>=1)
@@ -105,6 +124,9 @@ BACKUP_KEEP=7          # authorized_keys.bak-* backups kept by fix-crlf / restor
 WORK=""        # temp dir holding backups for rollback
 ARMED=0        # 1 while live files are being modified
 PW_UNDO=0      # 1 while a new 'passwords off' is not in effect yet
+NIST_UNDO=0    # 1 while a new 'nist on' is not in effect yet
+NIST=0         # 1 when this run uses the NIST lists
+NIST_PAUSED=0  # 1 when NIST mode is on but pi has no key it accepts, so the normal lists are used
 CONF_BAD=0     # number of $CONF_FILE values that were refused
 TMP_FILES=()   # temp files next to their targets; removed on exit
 WATCHDOG=${SSH_HARDENING_WATCHDOG:-0}   # 1 when started by our systemd unit: only then alerts are sent
@@ -213,23 +235,45 @@ key_inventory() {
     done
 }
 
-# pq_key_ok TYPE — true for a post-quantum key TYPE as `ssh-keygen -l` prints it (MLDSA44-ED25519)
-# whose algorithm (ssh-mldsa44-ed25519) is in PREF_PUBKEY. One OpenSSH adds later counts once it is
-# listed there; until then it is a non-policy type, which never locks anyone out.
-pq_key_ok() { [[ $1 == MLDSA* && " ${PREF_PUBKEY[*]} " == *" ssh-${1,,} "* ]]; }
+# key_alg TYPE BITS — the signature algorithm of a key as `ssh-keygen -l` prints it.
+key_alg() {
+    case $1 in
+        ED25519) echo ssh-ed25519 ;;
+        ED25519-SK) echo sk-ssh-ed25519@openssh.com ;;
+        ECDSA) echo "ecdsa-sha2-nistp$2" ;;
+        ECDSA-SK) echo "sk-ecdsa-sha2-nistp$2@openssh.com" ;;
+        RSA) echo rsa-sha2-512 ;;
+        *) echo "ssh-${1,,}" ;;      # MLDSA44-ED25519
+    esac
+}
 
-# assess_keys — set PUBKEY_SAFE / RSA_SAFE / RSA_USER_KEYS / PI_ED25519 so restrictions never lock out a key.
+# key_ok TYPE BITS — true if the policy accepts this key. ED25519 always counts outside NIST mode. A
+# type that is not in PREF_PUBKEY is a non-policy type, which never locks anyone out.
+key_ok() {
+    case $1 in
+        RSA) (( $2 >= MIN_RSA_BITS )); return ;;
+        ED25519|ED25519-SK) (( NIST )) || return 0 ;;
+    esac
+    [[ " ${PREF_PUBKEY[*]} " == *" $(key_alg "$1" "$2") "* ]]
+}
+
+# assess_keys — set PUBKEY_SAFE / RSA_SAFE / RSA_USER_KEYS / PI_OTHER so restrictions never lock out a
+# key. In NIST mode refusing old keys is the point: select_policy made sure that pi has a newer one.
 assess_keys() {
-    PUBKEY_SAFE=1 RSA_SAFE=1 RSA_USER_KEYS=0 PI_ED25519=0
+    PUBKEY_SAFE=1 RSA_SAFE=1 RSA_USER_KEYS=0 PI_OTHER=0
     local t b src
     while read -r t b src _; do
-        pq_key_ok "$t" && t=ED25519
-        case $t in
-            ED25519|ED25519-SK) [[ $src == "${AUTH_KEY_FILES[0]}" ]] && PI_ED25519=1 ;;
-            RSA) [[ $src == "$HOST_RSA_PUB" ]] || RSA_USER_KEYS=1
-                 (( b >= MIN_RSA_BITS )) || { RSA_SAFE=0; log warning "RSA-$b key in $src < $MIN_RSA_BITS: skipping RequiredRSASize"; } ;;
-            *) PUBKEY_SAFE=0; log warning "$t key in $src: skipping PubkeyAcceptedAlgorithms to avoid lockout" ;;
-        esac
+        if [[ $t == RSA ]]; then
+            if key_ok "$t" "$b"; then [[ $src == "$HOST_RSA_PUB" ]] || RSA_USER_KEYS=1
+            elif (( NIST )); then log warning "RSA-$b key in $src < $MIN_RSA_BITS: NIST mode refuses it where sshd can"
+            else
+                [[ $src == "$HOST_RSA_PUB" ]] || RSA_USER_KEYS=1
+                RSA_SAFE=0; log warning "RSA-$b key in $src < $MIN_RSA_BITS: skipping RequiredRSASize"
+            fi
+        elif key_ok "$t" "$b"; then [[ $src != "${AUTH_KEY_FILES[0]}" ]] || PI_OTHER=1
+        elif (( ! NIST )); then
+            PUBKEY_SAFE=0; log warning "$t-$b key in $src: skipping PubkeyAcceptedAlgorithms to avoid lockout"
+        fi
     done < <(key_inventory)
 }
 
@@ -238,10 +282,8 @@ pubkey_list_ok() {
     local t b
     while read -r t b _; do
         case $t in
-            ED25519)    [[ ,$1, == *,ssh-ed25519,* ]] && return 0 ;;
-            ED25519-SK) [[ ,$1, == *,sk-ssh-ed25519@openssh.com,* ]] && return 0 ;;
-            RSA)        (( b >= MIN_RSA_BITS )) && [[ ,$1, == *,rsa-sha2-* ]] && return 0 ;;
-            MLDSA*)     [[ ,$1, == *",ssh-${t,,},"* ]] && return 0 ;;
+            RSA) (( b >= MIN_RSA_BITS )) && [[ ,$1, == *,rsa-sha2-* ]] && return 0 ;;
+            *)   [[ ,$1, == *",$(key_alg "$t" "$b"),"* ]] && return 0 ;;
         esac
     done < <(pi_login_keys)
     return 1
@@ -263,6 +305,36 @@ hostkey_list_ok() {
     return 1
 }
 
+# nist_host_keys LIST — the host key files for NIST mode: those sshd can load and LIST offers.
+nist_host_keys() {
+    local f t _
+    for f in "$NIST_HOSTKEY" /etc/ssh/ssh_host_mldsa*_key "${HOST_RSA_PUB%.pub}"; do
+        [[ -s $f ]] || continue
+        read -r t _ < <(ssh-keygen -y -P '' -f "$f" 2>/dev/null </dev/null) || continue
+        if [[ $t == ssh-rsa ]]; then
+            t=$(ssh-keygen -lf "$f" 2>/dev/null) || continue
+            (( ${t%% *} >= MIN_RSA_BITS )) || continue
+            t=rsa-sha2-512
+        fi
+        [[ ,$1, != *,"$t",* ]] || printf '%s\n' "$f"
+    done
+}
+
+# ensure_nist_host_key — create the P-384 host key if it is missing or damaged. The watchdog can't
+# write to /home; it goes on with the other host keys until the next apply.
+ensure_nist_host_key() {
+    ssh-keygen -y -P '' -f "$NIST_HOSTKEY" >/dev/null 2>&1 </dev/null && return 0
+    make_work
+    rm -f "$WORK/hostkey" "$WORK/hostkey.pub"
+    if ssh-keygen -q -t ecdsa -b 384 -N '' -C "$NAME" -f "$WORK/hostkey" </dev/null \
+        && replace_file "$WORK/hostkey" "$NIST_HOSTKEY" 2>/dev/null \
+        && replace_file "$WORK/hostkey.pub" "$NIST_HOSTKEY.pub" 2>/dev/null; then
+        log notice "created the P-384 host key $NIST_HOSTKEY; clients will say that the host identification has changed"
+    else
+        log warning "no usable P-384 host key and could not create $NIST_HOSTKEY (fix: apply)"
+    fi
+}
+
 # build_dropin — emit the drop-in for this host's OpenSSH and key inventory on stdout.
 build_dropin() {
     local kex ciphers macs hka pka
@@ -271,17 +343,17 @@ build_dropin() {
     macs=$(supported mac "${PREF_MACS[@]}")            || die 3 "no policy MAC supported"
     hka=$(supported key-sig "${PREF_HOSTKEY[@]}")      || die 3 "no policy host key alg supported"
     assess_keys
-    local req_rsa=0 allow_rsa=1 a pk=()
+    local req_rsa=0 allow_rsa=1 a pk=() hostkeys=()
     probe "RequiredRSASize=$MIN_RSA_BITS" && req_rsa=1
     (( req_rsa )) || log info "RequiredRSASize unsupported by $(ssh -V 2>&1 | cut -d, -f1) (needs OpenSSH 9.1+)"
     case $ALLOW_RSA_PUBKEYS in
         yes) allow_rsa=1 ;;
-        no)  if (( PI_ED25519 )); then allow_rsa=0
-             else log warning "ALLOW_RSA_PUBKEYS=no ignored: pi has no ED25519 or ML-DSA key (treating as auto)"
+        no)  if (( PI_OTHER )); then allow_rsa=0
+             else log warning "ALLOW_RSA_PUBKEYS=no ignored: pi has no other accepted key (treating as auto)"
                   (( req_rsa || RSA_USER_KEYS )) || allow_rsa=0; fi ;;
         *)   (( req_rsa || RSA_USER_KEYS )) || allow_rsa=0 ;;
     esac
-    (( allow_rsa )) || log info "no RSA user keys and no RequiredRSASize: PubkeyAcceptedAlgorithms is ED25519-only"
+    (( allow_rsa )) || log info "no RSA user keys and no RequiredRSASize: PubkeyAcceptedAlgorithms has no RSA"
     for a in "${PREF_PUBKEY[@]}"; do
         (( allow_rsa )) || [[ $a != rsa-* ]] && pk+=("$a")
     done
@@ -295,7 +367,12 @@ build_dropin() {
     printf 'KexAlgorithms %s\n' "$kex"
     printf 'Ciphers %s\n' "$ciphers"
     printf 'MACs %s\n' "$macs"
-    if hostkey_list_ok "$hka"; then
+    (( ! NIST )) || mapfile -t hostkeys < <(nist_host_keys "$hka")
+    if (( ${#hostkeys[@]} )); then
+        # Naming any HostKey turns the built-in defaults off, so all of them are named.
+        printf 'HostKey %s\n' "${hostkeys[@]}"
+        printf 'HostKeyAlgorithms %s\n' "$hka"
+    elif hostkey_list_ok "$hka"; then
         printf 'HostKeyAlgorithms %s\n' "$hka"
     else
         log err "none of sshd's host keys fits HostKeyAlgorithms '$hka': skipping it to avoid lockout (missing or damaged key in /etc/ssh? 'ssh-keygen -A' creates missing ones)"
@@ -357,6 +434,10 @@ cleanup() {
     if (( rc != 0 && PW_UNDO )); then
         rm -f "$PW_STATE"
         log err "'passwords off' did not complete, so it was not saved"
+    fi
+    if (( rc != 0 && NIST_UNDO )); then
+        rm -f "$NIST_STATE"
+        log err "'nist on' did not complete, so it was not saved"
     fi
     (( ${#TMP_FILES[@]} )) && rm -f -- "${TMP_FILES[@]}"
     [[ -n $WORK ]] && rm -rf -- "$WORK"
@@ -469,10 +550,11 @@ test_alert() {
 
 # dropin_drift OLD NEW — names of the directives that differ between two versions of the drop-in.
 dropin_drift() {
-    awk 'NR == FNR { if (!/^#/) old[$1] = $0; next }
+    # A line that is in both is no drift; HostKey can be there more than once.
+    awk 'NR == FNR { if (!/^#/) old[$0] = $1; next }
          /^#/ { next }
-         { if (old[$1] != $0) print $1; delete old[$1] }
-         END { for (k in old) if (k != "") print k }' "$1" "$2" | sort | paste -sd, | sed 's/,/, /g'
+         { if ($0 in old) delete old[$0]; else print $1 }
+         END { for (k in old) if (k != "") print old[k] }' "$1" "$2" | sort -u | paste -sd, | sed 's/,/, /g'
 }
 
 reload_sshd() {
@@ -515,6 +597,7 @@ enforce() {
     make_work
     cp -p "$SSHD_CONFIG" "$WORK/sshd_config"
     [[ -f $DROPIN ]] && cp -p "$DROPIN" "$WORK/dropin"
+    (( ! NIST )) || ensure_nist_host_key
     build_dropin >"$WORK/new.conf"
     chown root:root "$WORK/new.conf"; chmod 0644 "$WORK/new.conf"
 
@@ -657,6 +740,7 @@ watchdog_health() {
 check() {
     if verify; then
         if (( CONF_LOADED )); then echo "config: $CONF_LOADED override(s) from $CONF_FILE"; fi
+        nist_line
         echo "PASS ($NAME $VERSION)"; sshd -T | grep -iE '^(kexalgorithms|ciphers|macs|hostkeyalgorithms|pubkeyacceptedalgorithms|requiredrsasize|maxstartups|persource|passwordauthentication)'
         watchdog_health || { log warning "policy OK but watchdog not healthy"; exit 6; }
     else
@@ -750,11 +834,7 @@ pi_login_keys() {
 has_pi_key() {
     local t b found=1
     while read -r t b _; do
-        pq_key_ok "$t" && found=0
-        case $t in
-            ED25519|ED25519-SK) found=0 ;;
-            RSA) (( b >= MIN_RSA_BITS )) && found=0 ;;
-        esac
+        key_ok "$t" "$b" && found=0
     done < <(pi_login_keys)
     (( found == 0 )) && sshd_reads_keys && strict_modes_ok
 }
@@ -762,10 +842,10 @@ has_pi_key() {
 # key_howto — instructions printed whenever the key gate stops the script.
 key_howto() {
     cat >&2 <<EOF
-STOPPED: pi has no usable ED25519 or RSA>=$MIN_RSA_BITS login key in ${AUTH_KEY_FILES[0]}
+STOPPED: pi has no usable ECDSA P-384, ED25519 or RSA>=$MIN_RSA_BITS login key in ${AUTH_KEY_FILES[0]}
 (forced-command, expired and cert-authority entries don't count, nor does any key while sshd is set
 not to accept it: sudo journalctl -t $NAME -b). Nothing was hardened. Set up key login first, from your computer (not the Firewalla):
-  ssh-keygen -t ed25519
+  ssh-keygen -t ecdsa -b 384
   ssh-copy-id pi@<firewalla-ip>
   ssh pi@<firewalla-ip>      # must log in without the SSH password
 Then re-run: $0
@@ -888,6 +968,199 @@ NOTE: SSH password login is ENABLED (script default: left on).
 EOF
 }
 
+# nist_on — true if the user turned NIST mode on (state survives reboot).
+nist_on() { [[ -f $NIST_STATE ]] && [[ $(tr -d '[:space:]' <"$NIST_STATE") == on ]]; }
+
+# use_nist — switch this run to the NIST lists. Returns 1, changing nothing, if pi has no key they accept.
+use_nist() {
+    local normal=("${PREF_PUBKEY[@]}")
+    NIST=1 PREF_PUBKEY=("${NIST_PUBKEY[@]}")
+    if has_pi_key; then PREF_KEX=("${NIST_KEX[@]}") PREF_HOSTKEY=("${NIST_HOSTKEY_ALGS[@]}"); return 0; fi
+    NIST=0 PREF_PUBKEY=("${normal[@]}")
+    return 1
+}
+
+# select_policy — use the NIST lists if NIST mode is on. Without a key they accept, the normal ones are
+# used until there is one: an old key that still works beats a lockout.
+select_policy() {
+    nist_on || return 0
+    local _
+    for _ in 1 2 3; do      # authorized_keys may be caught between truncate and write
+        if use_nist; then return 0; fi
+        sleep 1
+    done
+    if use_nist; then return 0; fi
+    NIST_PAUSED=1
+    log warning "NIST mode is paused: pi has no login key it accepts, so the normal policy is used until there is one"
+    # With no key at all, the key gate has more to say.
+    if has_pi_key; then
+        alert nist 72000 "NIST mode for SSH is paused" "pi has no ECDSA P-384/P-521, ML-DSA or RSA login key in ${AUTH_KEY_FILES[0]} any more, so older keys are accepted again to keep you from being locked out. NIST mode resumes once there is such a key."
+    fi
+}
+
+# nist_line — state of NIST mode, for check and `nist check`.
+nist_line() {
+    if (( NIST_PAUSED )); then echo "NIST mode: on, but PAUSED (pi has no login key it accepts; see: nist check)"
+    elif (( NIST )); then echo "NIST mode: on (schedule of $NIST_DATE)"
+    else echo "NIST mode: off"; fi
+}
+
+# nist_class ALG — PQ, INTERIM (acceptable until end of 2028), NOTE or OLD (deprecated, or never approved).
+nist_class() {
+    case $1 in
+        mlkem*|ssh-mldsa*) echo PQ ;;
+        sntrup*) echo NOTE ;;
+        ssh-rsa|*-sha1|diffie-hellman-group1-*) echo OLD ;;
+        *nistp384*|*nistp521*|rsa-sha2-*|diffie-hellman-group*) echo INTERIM ;;
+        *) echo OLD ;;
+    esac
+}
+
+# nist_old_box — what this OpenSSH is too old for. Shown by `nist check` and before `nist on`.
+nist_old_box() {
+    local kex sig os=""
+    kex=$(ssh -Q kex) || kex=""
+    sig=$(ssh -Q key-sig) || sig=""
+    if [[ $kex == *mlkem768x25519* && $sig == *ssh-mldsa* ]]; then return 0; fi
+    [[ ! -r /etc/os-release ]] || os=$(sed -n 's/^PRETTY_NAME="\(.*\)"$/\1/p' /etc/os-release)
+    echo "WARNING: this box has old software: $(ssh -V 2>&1 | cut -d, -f1)${os:+ on $os}."
+    [[ $kex == *mlkem768x25519* ]] || cat <<'EOF'
+  - No ML-KEM (needs OpenSSH 9.9+), NIST's post-quantum key exchange. sntrup761x25519 is used
+    instead: post-quantum, but not a NIST algorithm. So this is not full NIST or FIPS compliance.
+EOF
+    [[ $sig == *ssh-mldsa* ]] || cat <<'EOF'
+  - No ML-DSA (needs OpenSSH 10.6+), so logins can't be post-quantum. P-384 and RSA are stopgaps:
+    NIST deprecates them after 2028.
+EOF
+    cat <<'EOF'
+  - Only a Firewalla firmware update can change that. Don't upgrade OpenSSH with apt.
+  - Whatever the keys: keep SSH closed to the internet and use the VPN.
+EOF
+}
+
+# nist_newer — ask GitHub for the date of the newest rules. Only the date is read; nothing is run.
+nist_newer() {
+    local date
+    date=$(curl -q -fsS --proto '=https' --connect-timeout 5 --max-time 15 "$UPSTREAM" 2>/dev/null \
+        | sed -n 's/^readonly NIST_DATE=\([0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}\)$/\1/p') || date=""
+    if ! [[ $date =~ ^[0-9-]{10}$ ]]; then
+        echo "Rules: $NIST_DATE. Could not ask GitHub for newer ones; see https://csrc.nist.gov/projects/crypto-transitions"
+    elif [[ $date > $NIST_DATE ]]; then
+        echo "Rules: $NIST_DATE. OUTDATED: there are newer ones of $date. In your clone: git pull && ./install.sh"
+        return 1
+    else echo "Rules: $NIST_DATE, the newest this project has."; fi
+}
+
+# nist_check [--offline] — compare sshd's effective settings and the authorized keys with NIST's schedule.
+nist_check() {
+    local eff name key list a c t b src fp comment bad=0
+    local -A found
+    eff=$(sshd -T 2>/dev/null) || die 1 "sshd -T failed"
+    nist_line
+    if [[ ${1:-} == --offline ]]; then echo "Rules: $NIST_DATE (not checked for newer ones)"
+    else nist_newer || bad=1; fi
+    echo
+    while IFS=: read -r name key; do
+        found=()
+        list=$(grep -im1 "^$key " <<<"$eff" | cut -d' ' -f2) || list=""
+        while read -r a; do
+            c=$(nist_class "$a")
+            found[$c]+="${found[$c]:+, }$a"
+        done < <(tr , '\n' <<<"$list" | sed -E 's/^(sk-.*)-cert-v01(@openssh.com)$/\1\2/; s/-cert-v01@openssh.com$//' | awk 'NF && !seen[$0]++')
+        for c in PQ NOTE INTERIM OLD; do
+            [[ -z ${found[$c]:-} ]] || printf '%-8s %-13s %s\n' "$c" "$name" "${found[$c]}"
+        done
+        [[ -z ${found[OLD]:-} ]] || bad=1
+    done <<'EOF'
+Key exchange:kexalgorithms
+Host keys:hostkeyalgorithms
+Logins:pubkeyacceptedalgorithms
+EOF
+    while read -r t b src fp comment; do
+        [[ $src != "$HOST_RSA_PUB" ]] || continue
+        c=$(nist_class "$(key_alg "$t" "$b")")
+        [[ $t != RSA ]] || (( b >= 2048 )) || c=OLD
+        # sshd refuses these in NIST mode, so they are only clutter.
+        if [[ $c == OLD ]]; then if (( NIST )); then c=REFUSED; else bad=1; fi; fi
+        printf '%-8s %-13s %s\n' "$c" "Your key" "$t-$b $fp ${comment:-<no comment>} [$src]"
+    done < <(key_inventory)
+    cat <<'EOF'
+
+PQ       post-quantum, where NIST wants everyone to go
+INTERIM  acceptable now; NIST deprecates it after 2028 and plans to disallow it after 2032
+NOTE     post-quantum, but not a NIST algorithm
+OLD      deprecated by NIST; curves under 384 bits (ED25519, P-256, X25519) are disallowed after 2027
+EOF
+    echo
+    nist_old_box
+    if (( bad )); then
+        if (( NIST )); then echo "RESULT: needs attention, see above."
+        else echo "RESULT: deprecated algorithms are in use. To turn them off: $0 nist on"; fi
+        exit 2
+    fi
+    echo "RESULT: no algorithm NIST has deprecated is accepted on its own."
+}
+
+# nist_cmd check|on|off [--yes|--offline]
+nist_cmd() {
+    local yes=${2:-} reply refused
+    case ${1:-check} in
+        check) nist_check "$yes" ;;
+        off)   # main removed the state already
+            log notice "NIST mode turned off by user"
+            require_pi_key; enforce
+            echo "NIST mode OFF. ED25519 keys work again. Clients see another host key: ssh-keygen -R <firewalla-ip>" ;;
+        on)
+            # An older watchdog copy would undo it.
+            if [[ -x $BIN ]] && ! cmp -s "$BIN" "$(readlink -f "$0")"; then
+                die 3 "the installed copy is another version: run ./install.sh first, then: $PMD nist on"
+            fi
+            if (( ! NIST )) && ! use_nist; then
+                log err "no login key for pi that NIST mode accepts; nothing was changed"
+                cat >&2 <<'EOF'
+STOPPED: NIST mode would lock you out: pi has no ECDSA P-384/P-521, ML-DSA or RSA login key.
+Add one first, from your computer (not the Firewalla):
+  ssh-keygen -t ecdsa -b 384 -f ~/.ssh/id_firewalla_p384
+  ssh-copy-id -i ~/.ssh/id_firewalla_p384.pub pi@<firewalla-ip>
+  ssh -i ~/.ssh/id_firewalla_p384 -o IdentitiesOnly=yes pi@<firewalla-ip>   # must log in without the password
+EOF
+                exit 4
+            fi
+            refused=$(key_inventory | while read -r t b src fp comment; do
+                [[ $src == "$HOST_RSA_PUB" ]] || key_ok "$t" "$b" || echo "      $t-$b $fp ${comment:-<no comment>} [$src]"
+            done)
+            {
+                nist_old_box
+                echo
+                echo "NIST MODE turns off ED25519, P-256 and plain X25519 for SSH (NIST's schedule of $NIST_DATE)."
+                if [[ -n $refused ]]; then echo "  - These keys will STOP WORKING:"; echo "$refused"; fi
+                cat <<'EOF'
+  - Phone apps, scripts and old clients that only know those can't connect any more.
+  - The Firewalla gets a new P-384 host key, so clients say REMOTE HOST IDENTIFICATION HAS CHANGED
+    and refuse to connect. On each: ssh-keygen -R <firewalla-ip>, connect again and compare the
+    fingerprint with the one shown below. The same goes for 'nist off'.
+  - Keep this session open and test a NEW login with your P-384, ML-DSA or RSA key.
+  - Safety valve: if pi's last accepted key disappears, older keys work again. Undo: nist off
+EOF
+            } >&2
+            if [[ $yes != --yes ]]; then
+                [[ -t 0 ]] || die 5 "refusing without a terminal; pass --yes to confirm"
+                read -r -p "Type 'enforce' to continue: " reply
+                [[ $reply == enforce ]] || { echo "Aborted; nothing changed."; exit 5; }
+            fi
+            nist_on || NIST_UNDO=1
+            make_work
+            printf 'on\n' >"$WORK/nist-state"
+            chmod 0644 "$WORK/nist-state"; chown pi:pi "$WORK/nist-state" 2>/dev/null || true
+            replace_file "$WORK/nist-state" "$NIST_STATE" || die 1 "cannot write $NIST_STATE"
+            enforce
+            NIST_UNDO=0
+            log notice "NIST mode turned on by user"
+            echo "NIST mode ON. Test a new login now. The new host key, for comparison:"
+            ssh-keygen -lf "$NIST_HOSTKEY.pub" || true ;;
+    esac
+}
+
 # crlf_count FILE — number of lines ending in CR (Windows line endings).
 crlf_count() { grep -c $'\r$' -- "$1" 2>/dev/null || true; }
 
@@ -999,18 +1272,18 @@ preflight() {
     while read -r t b src fp comment; do
         note=""
         case $t in
-            ED25519|ED25519-SK) verdict=OK ;;
             RSA) if (( b >= MIN_RSA_BITS )); then verdict=OK; else verdict=WEAK; weak=1; fi ;;
-            *)   if pq_key_ok "$t"; then verdict=OK; else verdict=BLOCK; block=1; fi ;;
+            *)   if key_ok "$t" "$b"; then verdict=OK; else verdict=BLOCK; block=1; fi ;;
         esac
         [[ $src == "${AUTH_KEY_FILES[0]}" ]] || note="  [$src]"
         if [[ -n ${seen[$src $fp]:-} ]]; then note+="  (duplicate)"; dup=1; fi
         seen[$src $fp]=1
         printf '%-7s  %-19s  %-50s  %s%s\n' "$verdict" "$t-$b" "$fp" "${comment:-<no comment>}" "$note"
     done < <(key_inventory)
-    (( weak ))  && echo "WEAK : RSA < $MIN_RSA_BITS bits -> RequiredRSASize (OpenSSH 9.1+) / ED25519-only mode skipped. Remove/replace that key."
+    (( weak ))  && echo "WEAK : RSA < $MIN_RSA_BITS bits -> RequiredRSASize (OpenSSH 9.1+) skipped. Remove/replace that key."
     (( dup ))   && echo "DUP  : same key listed more than once; harmless, safe to prune."
-    (( block )) && echo "BLOCK: non-policy key type -> PubkeyAcceptedAlgorithms skipped. Remove/replace to enable it."
+    if (( block && NIST )); then echo "BLOCK: refused in NIST mode. Replace that key (ssh-keygen -t ecdsa -b 384)."
+    elif (( block )); then echo "BLOCK: non-policy key type -> PubkeyAcceptedAlgorithms skipped. Remove/replace to enable it."; fi
     local f n
     for f in "${AUTH_KEY_FILES[@]}"; do
         [[ -f $f ]] || continue
@@ -1028,11 +1301,12 @@ main() {
     local mode=${1:-apply}
     [[ $mode == -h || $mode == --help ]] && { usage; exit 0; }
     [[ $mode == -V || $mode == --version ]] && { echo "$NAME $VERSION"; exit 0; }
-    [[ $mode =~ ^(apply|enforce|check|preflight|fix-crlf|restore-keys|remove|passwords|test-alert)$ ]] || { usage >&2; exit 3; }
+    [[ $mode =~ ^(apply|enforce|check|preflight|fix-crlf|restore-keys|remove|passwords|nist|test-alert)$ ]] || { usage >&2; exit 3; }
+    [[ $mode != nist || "${2:-check} ${3:-}" =~ ^(check\ (--offline)?|on\ (--yes)?|off\ (--yes)?)$ ]] || { usage >&2; exit 3; }
     (( EUID == 0 )) || exec sudo -n -- /bin/bash "$(readlink -f "$0")" "$mode" "${@:2}"
     [[ $mode != test-alert ]] || { test_alert; exit 0; }
     load_conf
-    readonly PREF_KEX PREF_CIPHERS PREF_MACS PREF_HOSTKEY PREF_PUBKEY ALLOW_RSA_PUBKEYS MIN_RSA_BITS BACKUP_KEEP
+    readonly PREF_CIPHERS PREF_MACS ALLOW_RSA_PUBKEYS   # use_nist sets the others MIN_RSA_BITS BACKUP_KEEP
     command -v sshd >/dev/null || die 3 "sshd not found"
 
     trap 'on_err $LINENO' ERR
@@ -1041,6 +1315,8 @@ main() {
     [[ -d $PRIVSEP_DIR ]] || install -d -m 0755 "$PRIVSEP_DIR"
     exec 9>"$LOCK"
     flock -w 60 9 || die 3 "lock busy: $LOCK"
+    [[ "$mode ${2:-}" != "nist off" ]] || rm -f "$NIST_STATE"
+    [[ $mode =~ ^(fix-crlf|restore-keys|remove)$ ]] || select_policy
 
     case $mode in
         apply)
@@ -1053,6 +1329,7 @@ main() {
         fix-crlf)  snapshot_originals; fix_crlf ;;
         restore-keys) restore_keys "${@:2}" ;;
         passwords) passwords_cmd "${@:2}" ;;
+        nist)    nist_cmd "${@:2}" ;;
         remove)  remove ;;
     esac
     # The hardening is in place, but not as the user configured it.

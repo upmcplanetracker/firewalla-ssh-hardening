@@ -2,6 +2,7 @@
 
 - [Files](#files)
 - [Policy](#policy)
+- [NIST mode](#nist-mode)
 - [Changing settings](#changing-settings)
 - [Lockout guards](#lockout-guards)
 - [Password login](#password-login)
@@ -23,6 +24,8 @@
 | `~/.firewalla/config/ssh-hardening.conf` | persistent | **Your overrides** (optional). See [Changing settings](#changing-settings) |
 | `~/.firewalla/config/ssh-hardening-notify.conf` | persistent | Where [alerts](#alerts) go (optional) |
 | `~/.firewalla/config/ssh-hardening.passwords` | persistent | Saved `passwords off` setting |
+| `~/.firewalla/config/ssh-hardening.nist` | persistent | Saved `nist on` setting |
+| `~/.firewalla/config/ssh-hardening_host_ecdsa384_key` | persistent | P-384 host key for [NIST mode](#nist-mode), readable only by root. Kept outside `/etc`, so it stays the same after a reboot |
 | `~/.ssh/authorized_keys.orig-ssh-hardening` | persistent | **Pristine copy**, taken the first time the script runs (`apply` or `fix-crlf`). Never overwritten or rotated. `uninstall.sh` restores it |
 | `~/.ssh/authorized_keys.bak-*` | persistent | Rotated backups (newest `BACKUP_KEEP` kept) |
 | `/etc/ssh/sshd_config.d/00-firewalla-ssh-hardening.conf` | until reboot (overlay) | Generated policy. **Don't edit it**: it's regenerated on every boot and whenever it drifts |
@@ -44,14 +47,64 @@ Each list is in preference order and filtered by `ssh -Q` to what the local Open
 | `Ciphers` | `chacha20-poly1305`, `aes256/128-gcm`, `aes256/192/128-ctr` | All active. No CBC, no 3DES |
 | `MACs` | `hmac-sha2-256/512-etm`, `umac-128-etm` | All active. Encrypt-then-MAC only, no SHA-1 |
 | `HostKeyAlgorithms` | `ssh-ed25519`, `ssh-mldsa44-ed25519`, `rsa-sha2-512/256` | Active, without ML-DSA (needs 10.4+). The ECDSA host key stays on disk but is never offered. No `ssh-rsa` (SHA-1) |
-| `PubkeyAcceptedAlgorithms` | `ssh-ed25519`, `ssh-mldsa44-ed25519`, `sk-ssh-ed25519`, `rsa-sha2-512/256` | **RSA is included only if needed** (`ALLOW_RSA_PUBKEYS=auto`): ED25519-only when no RSA user keys are present. **Guarded** (see below) |
+| `PubkeyAcceptedAlgorithms` | `ssh-ed25519`, `ssh-mldsa44-ed25519`, `sk-ssh-ed25519`, `ecdsa-sha2-nistp384/521`, `rsa-sha2-512/256` | **RSA is included only if needed** (`ALLOW_RSA_PUBKEYS=auto`): left out when no RSA user keys are present. **Guarded** (see below) |
 | `RequiredRSASize` | `MIN_RSA_BITS` (3072) | Not available (needs 9.1+). Skipped and logged |
 | `MaxStartups` | `10:30:60` | Active. DHEat mitigation |
 | `PerSourceMaxStartups` / `PerSourceNetBlockSize` | `3` / `32:128` | Active. Upstream added these in 9.8 and Ubuntu backported them. Each optional directive is probed, so it's used wherever it exists |
 
 **Why RSA is dropped automatically:** sshd 8.9 can't enforce a minimum RSA key size. With `ALLOW_RSA_PUBKEYS=auto`, RSA user keys are accepted only when sshd can enforce `RequiredRSASize`, or when an RSA key is actually in `authorized_keys` (so nobody is locked out). If someone later adds an RSA key, the watchdog sees the change and turns RSA back on.
 
-**Post-quantum keys:** OpenSSH 10.4 added `ssh-mldsa44-ed25519`, which signs with ML-DSA and ED25519 together. The policy already accepts it for user and host keys and treats it like ED25519, so it can be used as soon as Firewalla ships an OpenSSH that has it. Until then, **keep an ED25519 key**: sshd 8.9 skips ML-DSA lines in `authorized_keys`, so such a key can't log in and doesn't count for the key gate. The part that matters today, the key exchange, is already post-quantum with `sntrup761x25519`.
+**Post-quantum keys:** OpenSSH 10.4 added `ssh-mldsa44-ed25519`, which signs with ML-DSA and ED25519 together. The policy already accepts it for user and host keys and treats it like ED25519, so it can be used as soon as Firewalla ships an OpenSSH that has it. Until then, **keep an ECDSA P-384 or ED25519 key**: sshd 8.9 skips ML-DSA lines in `authorized_keys`, so such a key can't log in and doesn't count for the key gate. The part that matters today, the key exchange, is already post-quantum with `sntrup761x25519`.
+
+## NIST mode
+
+On December 30, 2026 NIST [moved up its schedule](https://csrc.nist.gov/projects/crypto-transitions) for retiring algorithms that aren't post-quantum:
+
+| When | What |
+|---|---|
+| Now | Curves under 384 bits (ED25519, P-256, X25519) are deprecated |
+| After 2027 | They are disallowed |
+| After 2028 | RSA, P-384 and larger curves are deprecated |
+| After 2032 | Everything that isn't post-quantum is planned to be disallowed |
+
+```bash
+ssh-hardening.sh nist check             # read-only report; exit 0 if nothing deprecated is in use, else 2
+ssh-hardening.sh nist check --offline   # the same without asking GitHub
+ssh-hardening.sh nist on                # warns, then asks you to type 'enforce' (--yes: don't ask)
+ssh-hardening.sh nist off               # back to the normal policy
+```
+
+**Where the rules come from:** the script can't read NIST's website. A person puts NIST's changes into the script, with their date. `nist check` asks GitHub for the date of the rules in this repo, and says so if yours are older. It reads only that date and runs nothing. To update: `git pull && ./install.sh`.
+
+### What `nist on` changes
+
+| | NIST mode | Today's Firewalla (OpenSSH 8.9) |
+|---|---|---|
+| `KexAlgorithms` | ML-KEM, `sntrup761x25519`, `ecdh-sha2-nistp384/521`, `diffie-hellman-group16/18` | No ML-KEM (needs 9.9+) |
+| `HostKeyAlgorithms` | ML-DSA, `ecdsa-sha2-nistp384`, RSA | No ML-DSA |
+| `PubkeyAcceptedAlgorithms` | ML-DSA, `ecdsa-sha2-nistp384/521`, `sk-ecdsa-sha2-nistp384`, RSA | No ML-DSA or P-384 security keys |
+
+- These lists replace `PREF_KEX`, `PREF_HOSTKEY` and `PREF_PUBKEY` from `ssh-hardening.conf`. Ciphers, MACs and everything else stay as they are.
+- **This isn't NIST or FIPS compliance.** `sntrup761x25519` isn't a NIST algorithm. It stays first because it is the only post-quantum key exchange OpenSSH 8.9 has, and P-384 alone wouldn't protect recorded traffic from a future quantum computer. ChaCha20-Poly1305 and UMAC aren't NIST algorithms either.
+- **sshd 8.9 can't refuse short RSA keys.** If you use an RSA key of 3072 bits or more, remove shorter ones from `authorized_keys` yourself.
+
+### Turning it on
+
+1. On each computer, make a P-384 key and copy it over:
+   ```bash
+   ssh-keygen -t ecdsa -b 384 -f ~/.ssh/id_firewalla_p384
+   ssh-copy-id -i ~/.ssh/id_firewalla_p384.pub pi@<firewalla-ip>
+   ssh -i ~/.ssh/id_firewalla_p384 -o IdentitiesOnly=yes pi@<firewalla-ip>   # must log in without the password
+   ```
+2. On the Firewalla, run `ssh-hardening.sh nist on`. It lists the keys that will stop working. **Keep the session open.**
+3. Clients now say `REMOTE HOST IDENTIFICATION HAS CHANGED` and refuse to connect, because the Firewalla shows a new P-384 host key. On each, run `ssh-keygen -R <firewalla-ip>`, connect again and compare the fingerprint with the one `nist on` printed. `nist off` changes the host key back, with the same effect.
+
+### Lockout guards
+
+- `nist on` is refused (exit 4) unless `pi` has a P-384, P-521, ML-DSA or RSA ≥ `MIN_RSA_BITS` login key. It can't tell whether you hold the private key, so test a new login.
+- **It pauses itself:** if the last such key disappears, the normal policy is used again, so an ED25519 key still in `authorized_keys` works. The watchdog sends an [alert](#alerts), and NIST mode resumes when there is a newer key.
+- If `nist on` fails, it is not saved.
+- It is refused (exit 3) if the installed watchdog copy is another version, which would undo it. Run `./install.sh` first.
 
 ## Changing settings
 
@@ -59,7 +112,7 @@ The adjustable settings are listed in the `USER SETTINGS` block at the top of `s
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `ALLOW_RSA_PUBKEYS` | `auto` | `auto` as described above. `yes` always allows RSA (any size on OpenSSH < 9.1). `no` never allows RSA, but is ignored unless `pi` has an ED25519 or ML-DSA key |
+| `ALLOW_RSA_PUBKEYS` | `auto` | `auto` as described above. `yes` always allows RSA (any size on OpenSSH < 9.1). `no` never allows RSA, but is ignored unless `pi` has a key of another accepted type |
 | `MIN_RSA_BITS` | `3072` | `RequiredRSASize` (9.1+) and preflight's `WEAK` threshold. 2048 to 16384 |
 | `BACKUP_KEEP` | `7` | Number of `authorized_keys.bak-*` backups kept. 1 to 9999 |
 | `PREF_KEX`, `PREF_CIPHERS`, `PREF_MACS`, `PREF_HOSTKEY`, `PREF_PUBKEY` | see Policy | Algorithm lists in preference order. Unsupported entries are dropped automatically |
@@ -81,10 +134,10 @@ nano ~/.firewalla/config/ssh-hardening.conf          # uncomment / edit lines
 
 ## Lockout guards
 
-- **Key gate:** `apply` and `enforce` (and `install.sh`) **stop without changing anything** unless `pi` has at least one ED25519, ED25519-SK, ML-DSA or RSA ≥ `MIN_RSA_BITS` key in `/home/pi/.ssh/authorized_keys`. They log the reason and print the steps for creating a key.
+- **Key gate:** `apply` and `enforce` (and `install.sh`) **stop without changing anything** unless `pi` has at least one ED25519, ED25519-SK, ECDSA P-384/P-521, ML-DSA or RSA ≥ `MIN_RSA_BITS` key in `/home/pi/.ssh/authorized_keys`. They log the reason and print the steps for creating a key.
 - **What counts as a login key:** forced-command keys (`command="..."`, such as the `ntp-ctl status` key for firewalla-nts-top's Hosts view), `cert-authority` lines and entries past their `expiry-time` don't count. Neither does anything while sshd ignores the file: `PubkeyAuthentication no`, an `AuthorizedKeysFile` that points elsewhere (also in a `Match User pi` block), or `StrictModes` with `~`, `~/.ssh` or `authorized_keys` writable by others. The check can't tell whether you hold the matching private key, so always test a new login.
-- **Key types:** If any key in `/home/pi/.ssh/authorized_keys` or `/root/.ssh/authorized_keys` is ECDSA, DSA or another non-policy type, `PubkeyAcceptedAlgorithms` is left out entirely.
-- **RSA:** In `auto` mode, any RSA user key keeps RSA accepted. `no` is ignored unless `pi` has an ED25519 or ML-DSA key. `RequiredRSASize` is left out if any authorized RSA key, or the RSA host key, is under `MIN_RSA_BITS`.
+- **Key types:** If any key in `/home/pi/.ssh/authorized_keys` or `/root/.ssh/authorized_keys` is ECDSA P-256, DSA or another non-policy type, `PubkeyAcceptedAlgorithms` is left out entirely.
+- **RSA:** In `auto` mode, any RSA user key keeps RSA accepted. `no` is ignored unless `pi` has a key of another accepted type. `RequiredRSASize` is left out if any authorized RSA key, or the RSA host key, is under `MIN_RSA_BITS`.
 - **Algorithm lists:** `PubkeyAcceptedAlgorithms` is left out if your `PREF_PUBKEY` would refuse every key `pi` can log in with.
 - **Host keys:** `HostKeyAlgorithms` is left out (and logged at `err`) if sshd has no loadable host key that fits it, for example when a power loss emptied the ED25519 and RSA key files, or `PREF_HOSTKEY` lists only a type this box has no key for. `sshd -t` accepts such a config, but no client could connect.
 - **Live re-check:** The watchdog watches `authorized_keys`. Adding a key relaxes the matching directive automatically.
@@ -147,7 +200,7 @@ The `post_main.d` script is renamed to `ssh-hardening.sh.disabled` first, so a r
    - The current file is saved as a rotated `.bak-*` first, so keys added since install can be recovered.
    - Once restored, the `.orig` copy is deleted.
    - An original without any keys is never restored over a file that has some.
-3. **Persistent state:** deletes the `passwords` setting and the `post_main.d` script, so nothing re-applies at boot. Your `ssh-hardening.conf`, `ssh-hardening-notify.conf` and the `.bak-*` backups are left in place. Delete them yourself if you don't need them.
+3. **Persistent state:** deletes the `passwords` and `nist` settings, the NIST mode host key and the `post_main.d` script, so nothing re-applies at boot. Your `ssh-hardening.conf`, `ssh-hardening-notify.conf` and the `.bak-*` backups are left in place. Delete them yourself if you don't need them.
 
 **Installed before pristine copies existed?** The first run of the new version snapshots `authorized_keys` **as it is at that moment**. If you already have an earlier hand-made backup that is the real original, seed the snapshot with it **before** updating:
 ```bash
@@ -181,6 +234,7 @@ If you already have alerts in [firewalla-huge-blocklists](https://github.com/upm
 | SSH settings corrected | Something changed `sshd_config` or the drop-in, and the watchdog put it right. Names the settings. You also get it after changing `ssh-hardening.conf`, or adding a key that changes the policy (such as a first RSA key) | hour |
 | SSH password login is back on | The [safety valve](#password-login): passwords were off and `pi`'s last usable key is gone | hour |
 | you may be locked out of SSH | The same, but sshd could not be reloaded | hour |
+| NIST mode for SSH is paused | [NIST mode](#nist-mode) is on, but `pi`'s last key it accepts is gone | 20 hours |
 | SSH hardening has a problem | The watchdog's run failed: no usable key, a refused setting, another config that wins, a full disk | 20 hours |
 
 - Only the watchdog sends alerts, not the commands you run yourself and not the run at boot.
@@ -198,7 +252,7 @@ Every file is replaced by writing a complete temp file and renaming it, so a ful
 ## Modes and exit codes
 
 ```
-ssh-hardening.sh [apply|enforce|check|preflight|fix-crlf|restore-keys [--yes]|remove|passwords on|off|status [--yes]|test-alert|-V|-h]
+ssh-hardening.sh [apply|enforce|check|preflight|fix-crlf|restore-keys [--yes]|remove|passwords on|off|status [--yes]|nist check|on|off [--yes]|test-alert|-V|-h]
 ```
 | Mode | Effect |
 |---|---|
@@ -209,6 +263,7 @@ ssh-hardening.sh [apply|enforce|check|preflight|fix-crlf|restore-keys [--yes]|re
 | `fix-crlf` | Strips Windows `\r` line endings from `authorized_keys` after making a rotated backup |
 | `restore-keys [--yes]` | Puts back `authorized_keys.orig-ssh-hardening`. Shows lines added and removed, asks first, and saves the current file as a rotated backup |
 | `passwords on\|off\|status [--yes]` | Toggle password login (see [Password login](#password-login)) |
+| `nist check\|on\|off` | Compare with, or enforce, NIST's newest schedule (see [NIST mode](#nist-mode)) |
 | `remove` | Removes the drop-in, the watchdog and (if the script added it) the Include line, then reloads sshd, for this boot only. `uninstall.sh` makes it permanent |
 | `test-alert` | Sends a test [alert](#alerts) |
 | `-V` | Prints the version. `check` shows it too |
@@ -217,10 +272,10 @@ ssh-hardening.sh [apply|enforce|check|preflight|fix-crlf|restore-keys [--yes]|re
 |---|---|
 | 0 | OK |
 | 1 | `sshd -t` failed, a file couldn't be written, or sshd couldn't be reloaded. Rolled back |
-| 2 | Effective config ≠ policy (something earlier in the config, or a `Match` block, overrides it) |
+| 2 | Effective config ≠ policy (something earlier in the config, or a `Match` block, overrides it). `nist check`: deprecated algorithms are in use, or the rules are outdated |
 | 3 | Usage or environment, or an invalid `ssh-hardening.conf` value (hardening applied, that key's default used) |
-| 4 | Key gate: no policy-compatible key for `pi` (nothing applied) |
-| 5 | Aborted: `passwords off` or `restore-keys` not confirmed, or no terminal without `--yes` |
+| 4 | Key gate: no policy-compatible key for `pi` (nothing applied), or none that NIST mode accepts |
+| 5 | Aborted: `passwords off`, `nist on` or `restore-keys` not confirmed, or no terminal without `--yes` |
 | 6 | `check`: policy is in effect, but the watchdog isn't running or its copy is outdated. Fix: `ssh-hardening.sh apply` |
 
 The script re-runs itself with `sudo -n` when started as `pi`.
@@ -238,7 +293,7 @@ Expect `kex: algorithm: sntrup761x25519-sha512…` on today's Firewalla, or `mlk
 - Logs: `sudo journalctl -t firewalla-ssh-hardening -b --no-pager` (`pi` is not in `adm`/`systemd-journal`, so `sudo` is required; drop `-b` for history across boots)
 - `requiredrsasize` missing from `check` → OpenSSH is older than 9.1 (Firewalla 8.9: expected), or a sub-`MIN_RSA_BITS` RSA key is present (run `preflight`).
 - `pubkeyacceptedalgorithms` shows no `rsa-sha2-*` → this is expected in `auto` mode with no RSA user keys. Add an RSA key, or set `ALLOW_RSA_PUBKEYS=yes`.
-- `pubkeyacceptedalgorithms` missing entirely → a non-policy key type (e.g. ECDSA) is present (`preflight` shows `BLOCK`).
+- `pubkeyacceptedalgorithms` missing entirely → a non-policy key type (e.g. ECDSA P-256) is present (`preflight` shows `BLOCK`).
 - `PerSource*` missing → this OpenSSH doesn't support it (upstream 9.8+, or a distro backport).
 - `check` exits 3 right after you edit `ssh-hardening.conf` → a value is invalid. The error names the key.
 - `check` exits 6 / prints `WATCHDOG:` lines → run `~/.firewalla/config/post_main.d/ssh-hardening.sh apply`. This is normal right after a manual `./ssh-hardening.sh apply` from the repo clone (the copies differ): use `./install.sh` instead.
