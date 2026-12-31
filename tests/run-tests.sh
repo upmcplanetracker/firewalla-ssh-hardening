@@ -510,10 +510,10 @@ t_nist_mode() {
     check "says that clients will refuse the new host key" has 'ssh-keygen -R' "$OUT"
     local k
     for k in kexalgorithms hostkeyalgorithms pubkeyacceptedalgorithms; do
-        check_not "$k: nothing deprecated" grep -qE ' (.*,)?(curve25519|ssh-ed25519|sk-ssh-ed25519|[a-z0-9-]*nistp256)' <(sshd -T | grep "^$k ")
-        check "$k: has P-384" grep -q nistp384 <(sshd -T | grep "^$k ")
+        check_not "$k: nothing deprecated" grep -qE ' (.*,)?(curve25519|ssh-ed25519|sk-ssh-ed25519|[a-z0-9-]*nistp256)' <(sshd -T | grep -i "^$k ")
+        check "$k: has P-384" grep -q nistp384 <(sshd -T | grep -i "^$k ")
     done
-    check "post-quantum key exchange stays first" grep -qE '^kexalgorithms (mlkem|sntrup)' <(sshd -T)
+    check "post-quantum key exchange stays first" grep -qiE '^kexalgorithms (mlkem|sntrup)' <(sshd -T)
     check "the new host key is used" eff "hostkey $HK"
     check "and private" [ "$(stat -c '%a %u' "$HK")" = "600 0" ]
     check_eq "check passes" 0 "$(rc_of check)"
