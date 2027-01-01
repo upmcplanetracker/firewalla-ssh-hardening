@@ -1,6 +1,6 @@
 # firewalla-ssh-hardening
 
-Locks the Firewalla's SSH server to post-quantum hybrid key exchange and modern-only crypto. The settings are re-applied on every boot, after firmware updates and whenever `sshd_config` or `authorized_keys` changes, and it can [send you an alert](CONFIGURATION.md#alerts) when that happens. Your original `authorized_keys` is kept so uninstalling can put it back.
+Locks the Firewalla's SSH server to post-quantum hybrid key exchange and modern-only crypto. The settings are re-applied on every boot, after firmware updates and whenever `sshd_config`, `authorized_keys` or your own settings file changes, and it can [send you an alert](CONFIGURATION.md#alerts) when that happens. Your original `authorized_keys` is kept so uninstalling can put it back.
 
 > ⚠️ **AI notice:** This project was written by [Claude](https://claude.ai) (Anthropic) with human review and on-device testing. Read the script before you run it as root on your network's gateway.
 
