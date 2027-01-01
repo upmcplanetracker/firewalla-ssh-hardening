@@ -39,7 +39,7 @@ umask 022
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 readonly NAME=firewalla-ssh-hardening
-readonly VERSION=1.3.1                          # same as the release tag
+readonly VERSION=1.4.0                          # same as the release tag
 readonly SSHD_CONFIG=/etc/ssh/sshd_config
 readonly DROPIN_DIR=/etc/ssh/sshd_config.d
 readonly DROPIN=$DROPIN_DIR/00-$NAME.conf       # 00- so no other drop-in sorts ahead (first match wins)
@@ -477,14 +477,14 @@ See: $PMD check"
 # as root. Returns 1 with NOTIFY_PROBLEM set if alerts are off or a value can't be used.
 load_notify() {
     local f file="" line key val
-    NOTIFY_URL="" NOTIFY_KIND=ntfy NOTIFY_TOKEN="" NOTIFY_PROBLEM=""
+    NOTIFY_URL="" NOTIFY_KIND=ntfy NOTIFY_TOKEN="" NOTIFY_NAME="" NOTIFY_PROBLEM=""
     for f in "${NOTIFY_FILES[@]}"; do [[ ! -f $f ]] || { file=$f; break; }; done
     if [[ -z $file ]]; then NOTIFY_PROBLEM="there is no ${NOTIFY_FILES[0]}"; return 1; fi
     while IFS= read -r line || [[ -n $line ]]; do
         [[ $line =~ ^[[:space:]]*([A-Z_]+)[[:space:]]*=[[:space:]]*(.*[^[:space:]])[[:space:]]*$ ]] || continue
         key=${BASH_REMATCH[1]} val=${BASH_REMATCH[2]}
         [[ $val =~ ^\"(.*)\"$ || $val =~ ^\'(.*)\'$ ]] && val=${BASH_REMATCH[1]}
-        case $key in NOTIFY_URL|NOTIFY_KIND|NOTIFY_TOKEN) printf -v "$key" '%s' "$val" ;; esac
+        case $key in NOTIFY_URL|NOTIFY_KIND|NOTIFY_TOKEN|NOTIFY_NAME) printf -v "$key" '%s' "$val" ;; esac
     done <"$file"
     if ! [[ $NOTIFY_URL =~ ^https?://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$ ]]; then
         NOTIFY_PROBLEM="NOTIFY_URL in $file must be an address such as https://ntfy.sh/your-topic"
@@ -506,19 +506,25 @@ quoted() {
 # send_alert KEY TITLE MESSAGE — up to three tries. curl gets everything on stdin, since any user can
 # read a command line; only the server is logged, because the topic works like a password.
 send_alert() {
-    local title="Firewalla: $2" body header answer="" code="" try server
+    local title body header answer="" code="" try server
     local -a headers
     if ! load_notify; then
         [[ $NOTIFY_PROBLEM == "there is no "* ]] || log warning "no alert sent: $NOTIFY_PROBLEM"
         return 1
     fi
+    # The name goes into a header. A bad one is left out: the alert matters more than its name.
+    if ! [[ $NOTIFY_NAME =~ ^[A-Za-z0-9\ ._\'\(\)-]{0,32}$ ]]; then
+        log warning "NOTIFY_NAME can have up to 32 letters, digits, spaces and . _ ' ( ) - (left out)"
+        NOTIFY_NAME=""
+    fi
+    title="Firewalla${NOTIFY_NAME:+ ($NOTIFY_NAME)}: $2"
     server=$(grep -oE '^https?://[^/]+' <<<"$NOTIFY_URL")
     if [[ $NOTIFY_KIND == ntfy ]]; then
         headers=("Title: $title" "Priority: high" "Tags: warning" "Content-Type: text/plain; charset=utf-8")
         body=$3
     else
         headers=("Content-Type: application/json")
-        body="{\"key\":\"ssh_$1\",\"title\":$(quoted "$title"),\"message\":$(quoted "$3"),\"state\":\"firing\",\"source\":\"ssh-hardening.sh\"}"
+        body="{\"key\":\"ssh_$1\",\"title\":$(quoted "$title"),\"message\":$(quoted "$3"),\"state\":\"firing\",\"source\":\"ssh-hardening.sh\"${NOTIFY_NAME:+,\"firewalla\":$(quoted "$NOTIFY_NAME")}}"
     fi
     [[ -z $NOTIFY_TOKEN ]] || headers+=("Authorization: Bearer $NOTIFY_TOKEN")
     for try in 1 2 3; do

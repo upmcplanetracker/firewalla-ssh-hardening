@@ -478,6 +478,16 @@ t_alerts() {
     run test-alert
     check "webhook JSON" has '"{\\"key\\":\\"ssh_test\\",\\"title\\":' /run/sent
     check "token" has 'Authorization: Bearer abc.def' /run/sent
+    check_not "no name set: none sent" has '"firewalla' /run/sent
+    echo 'NOTIFY_NAME="Mom'"'"'s (attic)"' >>"$CONFDIR/ssh-hardening-notify.conf"
+    run test-alert
+    check "the name is in the title" has "Firewalla (Mom's (attic)): test from" /run/sent
+    check "and in the JSON" has '"firewalla\\":\\"Mom' /run/sent
+    printf 'NOTIFY_URL=https://ntfy.example/t\nNOTIFY_NAME=a"b\n' >"$CONFDIR/ssh-hardening-notify.conf"
+    rm /run/sent
+    check_eq "a bad name doesn't stop the alert" 0 "$(rc_of test-alert)"
+    check "it is left out" has 'Title: Firewalla: test from' /run/sent
+    check "and the log says so" has 'NOTIFY_NAME can have' /run/syslog
 }
 
 # NIST mode: no ED25519, P-256 or plain X25519.

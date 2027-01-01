@@ -227,7 +227,7 @@ echo 'NOTIFY_URL=https://ntfy.sh/your-topic' > ~/.firewalla/config/ssh-hardening
 chmod 600 ~/.firewalla/config/ssh-hardening-notify.conf
 ~/.firewalla/config/post_main.d/ssh-hardening.sh test-alert
 ```
-If you already have alerts in [firewalla-huge-blocklists](https://github.com/upmcplanetracker/firewalla-huge-blocklists), its `blocklists-notify.conf` is used and there is nothing to set up. `NOTIFY_KIND=webhook` sends JSON instead, and `NOTIFY_TOKEN` is sent as `Authorization: Bearer ...`.
+If you already have alerts in [firewalla-huge-blocklists](https://github.com/upmcplanetracker/firewalla-huge-blocklists), its `blocklists-notify.conf` is used and there is nothing to set up. `NOTIFY_KIND=webhook` sends JSON instead, and `NOTIFY_TOKEN` is sent as `Authorization: Bearer ...`. With several Firewallas, `NOTIFY_NAME=Office` puts a name in the title (up to 32 letters, digits, spaces and `. _ ' ( ) -`): `Firewalla (Office): ...`.
 
 | Alert | Sent when | At most every |
 |---|---|---|
