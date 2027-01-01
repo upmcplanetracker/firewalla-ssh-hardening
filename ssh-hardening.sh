@@ -39,7 +39,7 @@ umask 022
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 readonly NAME=firewalla-ssh-hardening
-readonly VERSION=1.3.0                          # same as the release tag
+readonly VERSION=1.3.1                          # same as the release tag
 readonly SSHD_CONFIG=/etc/ssh/sshd_config
 readonly DROPIN_DIR=/etc/ssh/sshd_config.d
 readonly DROPIN=$DROPIN_DIR/00-$NAME.conf       # 00- so no other drop-in sorts ahead (first match wins)
@@ -1306,7 +1306,7 @@ main() {
     (( EUID == 0 )) || exec sudo -n -- /bin/bash "$(readlink -f "$0")" "$mode" "${@:2}"
     [[ $mode != test-alert ]] || { test_alert; exit 0; }
     load_conf
-    readonly PREF_CIPHERS PREF_MACS ALLOW_RSA_PUBKEYS   # use_nist sets the others MIN_RSA_BITS BACKUP_KEEP
+    readonly PREF_CIPHERS PREF_MACS ALLOW_RSA_PUBKEYS MIN_RSA_BITS BACKUP_KEEP   # use_nist sets the other lists
     command -v sshd >/dev/null || die 3 "sshd not found"
 
     trap 'on_err $LINENO' ERR
